@@ -123,6 +123,9 @@ cmake --build build\ReleaseOV --parallel
 
 </details>
 
+> [!NOTE]
+> **Translation path.** By default the backend uses the in-tree GGML-to-OpenVINO translator (`ggml/src/ggml-openvino/`), which needs only the stock OpenVINO runtime. To translate with the OpenVINO GGUF frontend instead (`ggml/src/ggml-openvino-ggml-frontend/`), add `-DGGML_OPENVINO_GGUF_FRONTEND=ON`; this requires an OpenVINO build that exports the `openvino::frontend::gguf` CMake target, and configuration fails with an explicit error if it is missing. Settings that only exist on the frontend path (for example `GGML_OPENVINO_DISABLE_SCALE_REORDER`) have no effect with the default translator.
+
 ### Run
 
 Download a model:
@@ -380,6 +383,7 @@ The defaults fit most models. The variables below trade one property for another
 | `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `auto` | Where RoPE computes cos and sin: `host`, `device`, `device_f32` or `auto`. |
 | `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | auto | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. Unset: on for the Lunar Lake NPU, off elsewhere. |
 | `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | auto | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. |
+| `GGML_OPENVINO_DISABLE_SCALE_REORDER` | GPU, NPU | Boolean | `0` | OpenVINO GGUF frontend path only. Apply a constant scale (Granite's residual and attention multipliers) before the MatMul it follows instead of after it, so an f16 plugin does not overflow on blocks whose unscaled result is out of range. The result is identical in exact arithmetic. Not applied on the CPU, which runs in f32. `1` turns it off. |
 | `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Requantize `Q6_K` and `Q5_K` weights to a 4-bit layout instead of `Q8_0_C`. |
 | `GGML_OPENVINO_EXACT_ZERO_POINT` | CPU, GPU | Boolean | `0` | Keep the exact zero point of asymmetric weights, not an integer one. Higher accuracy, lower speed. |
 
