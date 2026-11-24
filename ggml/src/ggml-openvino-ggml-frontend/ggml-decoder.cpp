@@ -2107,11 +2107,6 @@ ov::Any GgmlOvDecoder::get_attribute(const std::string & name) const {
                                     "REPEAT output dimensions must be integer multiples of the input dimensions");
                     repeats[axis] = static_cast<int64_t>(output_shape[axis] / input_shape[axis]);
                 }
-                const auto dynamic_dim = get_op_dynamic_dim(m_node_idx);
-                if (dynamic_dim >= 0) {
-                    const size_t dynamic_axis = repeats.size() - 1 - static_cast<size_t>(dynamic_dim);
-                    if (repeats[dynamic_axis] != 1) return ov::Any{};
-                }
                 return repeats;
             }
             break;
@@ -2128,6 +2123,7 @@ ov::Any GgmlOvDecoder::get_attribute(const std::string & name) const {
             if (name == "im2col_params") return std::vector<int32_t>(node->op_params, node->op_params + 10);
             break;
 
+        case GGML_OP_CONV_2D:
         case GGML_OP_CONV_2D_DW:
             if (name == "conv_params") return std::vector<int64_t>(node->op_params, node->op_params + 6);
             break;
