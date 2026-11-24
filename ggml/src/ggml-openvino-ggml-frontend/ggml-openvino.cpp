@@ -1506,17 +1506,16 @@ static ggml_openvino_op_support get_op_support_status(const ggml_tensor * op) {
     static const std::unordered_set<std::string> supported = {
         // clang-format off
         "GGML_OP_NONE",
-        "GGML_OP_ADD", "GGML_OP_ADD1", "GGML_OP_ADD_ID", "GGML_OP_ARGSORT", "GGML_OP_CLAMP", "GGML_OP_CONCAT",
+        "GGML_OP_ADD", "GGML_OP_ADD_ID", "GGML_OP_ARGSORT", "GGML_OP_CLAMP", "GGML_OP_CONCAT",
         "GGML_OP_CONT", "GGML_OP_CONV_2D", "GGML_OP_CONV_2D_DW", "GGML_OP_CONV_3D", "GGML_OP_CONV_TRANSPOSE_1D",
         "GGML_OP_CONV_TRANSPOSE_2D", "GGML_OP_COS", "GGML_OP_CPY", "GGML_OP_CUMSUM", "GGML_OP_DIAG",
-        "GGML_OP_DIV", "GGML_OP_DUP", "GGML_OP_FILL", "GGML_OP_FLASH_ATTN_EXT", "GGML_OP_GATED_DELTA_NET", "GGML_OP_GET_REL_POS",
+        "GGML_OP_DIV", "GGML_OP_DUP", "GGML_OP_FILL", "GGML_OP_FLASH_ATTN_EXT", "GGML_OP_GATED_DELTA_NET",
         "GGML_OP_GET_ROWS", "GGML_OP_IM2COL", "GGML_OP_IM2COL_3D", "GGML_OP_L2_NORM", "GGML_OP_LOG", "GGML_OP_MEAN", "GGML_OP_MUL", "GGML_OP_MUL_MAT",
         "GGML_OP_MUL_MAT_ID", "GGML_OP_NORM", "GGML_OP_PAD", "GGML_OP_PERMUTE", "GGML_OP_POOL_2D", "GGML_OP_REPEAT",
         "GGML_OP_RESHAPE", "GGML_OP_RMS_NORM", "GGML_OP_ROLL", "GGML_OP_ROPE", "GGML_OP_SCALE", "GGML_OP_SET",
         "GGML_OP_SET_ROWS", "GGML_OP_SIN", "GGML_OP_SOFT_MAX", "GGML_OP_SOLVE_TRI", "GGML_OP_SQR", "GGML_OP_SQRT",
         "GGML_OP_SSM_CONV", "GGML_OP_SSM_SCAN", "GGML_OP_SUB", "GGML_OP_SUM", "GGML_OP_SUM_ROWS", "GGML_OP_TOP_K",
-        "GGML_OP_TRANSPOSE", "GGML_OP_TRI", "GGML_OP_UPSCALE", "GGML_OP_VIEW", "GGML_OP_WIN_PART",
-        "GGML_OP_WIN_UNPART",
+        "GGML_OP_TRANSPOSE", "GGML_OP_TRI", "GGML_OP_UPSCALE", "GGML_OP_VIEW",
         "GGML_UNARY_OP_ELU", "GGML_UNARY_OP_EXP", "GGML_UNARY_OP_EXPM1", "GGML_UNARY_OP_GELU", "GGML_UNARY_OP_GELU_ERF",
         "GGML_UNARY_OP_GELU_QUICK", "GGML_UNARY_OP_HARDSIGMOID", "GGML_UNARY_OP_NEG", "GGML_UNARY_OP_RELU", "GGML_UNARY_OP_ROUND",
         "GGML_UNARY_OP_SIGMOID", "GGML_UNARY_OP_SILU", "GGML_UNARY_OP_SOFTPLUS", "GGML_UNARY_OP_STEP",
@@ -1528,6 +1527,113 @@ static ggml_openvino_op_support get_op_support_status(const ggml_tensor * op) {
     const std::string op_type = GgmlOvDecoder::compute_op_type(op);
     if (supported.count(op_type) == 0) {
         return {false, "op " + op_type + " is not supported"};
+    }
+
+    switch (op->op) {
+    case GGML_OP_CONCAT: {
+        if (op->type == GGML_TYPE_I64) {
+            return {false, "CONCAT with I64 type is not supported"};
+        }
+        // quantized inputs are dequantized, so the output cannot be written in the quantized type
+        if (ggml_is_quantized(op->type)) {
+            return {false, "CONCAT with quantized type is not supported"};
+        }
+        break;
+    }
+    case GGML_OP_SET: {
+        // the frontend SET writes src1 as one contiguous range of dst, so the dst view must be contiguous
+        size_t expected = ggml_type_size(op->type);
+        for (int i = 1; i < GGML_MAX_DIMS; i++) {
+            expected *= op->src[1]->ne[i - 1];
+            if (op->src[1]->ne[i] > 1 && static_cast<size_t>(op->op_params[i - 1]) != expected) {
+                return {false, "SET into a non-contiguous region of dst is not supported"};
+            }
+        }
+        break;
+    }
+    case GGML_OP_GET_ROWS: {
+        if (op->ne[3] != 1) {
+            return {false, "GET_ROWS with ne[3] != 1 (ne[3]=" + std::to_string(op->ne[3]) + ") is not supported"};
+        }
+        break;
+    }
+    case GGML_OP_SET_ROWS: {
+        // the frontend SET_ROWS writes rows of a 2-D destination from one flat row index list
+        if (op->ne[2] != 1 || op->ne[3] != 1) {
+            return {false, "SET_ROWS into a destination with ne[2] or ne[3] != 1 is not supported"};
+        }
+        if (ggml_is_quantized(op->type)) {
+            return {false, "SET_ROWS to quantized destination is not supported"};
+        }
+        break;
+    }
+    case GGML_OP_ADD:
+    case GGML_OP_MUL:
+    case GGML_OP_SUB: {
+        // only the frontend ADD promotes mixed float types
+        if (op->op != GGML_OP_ADD && op->src[0]->type != op->src[1]->type &&
+            (op->src[0]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_BF16)) {
+            return {false, "MUL/SUB with BF16 and a different src1 type is not supported"};
+        }
+        // the frontend broadcasts NumPy-style, so each src1 dim must equal the src0 dim or be 1
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            if (op->src[0]->ne[i] != op->src[1]->ne[i] && op->src[0]->ne[i] != 1 && op->src[1]->ne[i] != 1) {
+                return {false, "ADD/MUL/SUB with incompatible broadcast shapes: src0->ne[" + std::to_string(i) + "]=" +
+                               std::to_string(op->src[0]->ne[i]) + ", src1->ne[" + std::to_string(i) + "]=" +
+                               std::to_string(op->src[1]->ne[i])};
+            }
+        }
+        break;
+    }
+    case GGML_OP_CONV_2D:
+    case GGML_OP_CONV_2D_DW: {
+        const int32_t * params = op->op_params;
+        const int64_t dilated_kw = (int64_t) params[4] * (op->src[0]->ne[0] - 1) + 1;
+        const int64_t dilated_kh = (int64_t) params[5] * (op->src[0]->ne[1] - 1) + 1;
+        if (op->src[1]->ne[0] + 2 * params[2] < dilated_kw || op->src[1]->ne[1] + 2 * params[3] < dilated_kh) {
+            return {false, "CONV_2D padded input is smaller than kernel"};
+        }
+        break;
+    }
+    case GGML_OP_FLASH_ATTN_EXT: {
+        // K/V row lists (ggml_flash_attn_ext_rows) are not supported
+        if (op->src[5] != nullptr) {
+            return {false, "FLASH_ATTN_EXT with K/V row lists is not supported"};
+        }
+        break;
+    }
+    case GGML_OP_CPY: {
+        if (ggml_is_quantized(op->type)) {
+            return {false, "CPY to quantized destination (e.g. f32 -> q4_0) is not supported"};
+        }
+        // the write-back of rollback snapshots of a GATED_DELTA_NET that is rejected below
+        if (op->src[0]->op == GGML_OP_VIEW && op->src[0]->src[0] != nullptr &&
+            op->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET && op->src[0]->src[0]->op_params[0] > 1) {
+            return {false, "CPY of GATED_DELTA_NET rollback snapshots is not supported"};
+        }
+        break;
+    }
+    case GGML_OP_GATED_DELTA_NET: {
+        if (op->op_params[0] > 1) {
+            return {false, "GATED_DELTA_NET with rollback snapshots (K > 1) is not supported"};
+        }
+        break;
+    }
+    case GGML_OP_SSM_SCAN: {
+        // SelectiveSSM implements the Mamba-2 recurrence: scalar decay per head, one final state
+        if (op->src[3]->ne[0] != 1) {
+            return {false, "SSM_SCAN with Mamba-1 state-wise decay is not supported"};
+        }
+        if (op->op_params[0] > 1) {
+            return {false, "SSM_SCAN with rollback snapshots (K > 1) is not supported"};
+        }
+        if (ggml_openvino_is_static()) {
+            return {false, "SSM_SCAN requires dynamic execution"};
+        }
+        break;
+    }
+    default:
+        break;
     }
     return {};
 }
