@@ -1,9 +1,8 @@
 #pragma once
 
-// Shared with the in-tree translator: one copy lives in ../ggml-openvino/ and is compiled into both builds.
-#include "../ggml-openvino/ggml-openvino-extra.h"
+#include "../ggml-openvino-extra.h"
 
-// Settings below are read only by the OpenVINO GGUF frontend path, so they live here and not in the shared file.
+// Settings read only by the OpenVINO GGUF frontend path.
 
 // Apply a constant scale (Granite's residual and attention multipliers) before the MatMul it follows instead of
 // after it, so an f16 plugin does not overflow on blocks whose unscaled result is out of range. The rewrite is exact

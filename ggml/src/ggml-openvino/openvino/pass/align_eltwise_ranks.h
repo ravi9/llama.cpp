@@ -30,7 +30,9 @@ namespace pass {
 class AlignEltwiseOperandRanks : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("ov::frontend::ggml::pass::AlignEltwiseOperandRanks")
-    AlignEltwiseOperandRanks();
+    // match_power_rms_norm: also recognize an RMS norm built as x * pow(mean(x^2) + eps, -0.5) (OpenVINO GGUF
+    // frontend); the in-tree translator builds x * (1 / sqrt(mean(x^2) + eps)).
+    explicit AlignEltwiseOperandRanks(bool match_power_rms_norm = false);
 };
 
 }  // namespace pass

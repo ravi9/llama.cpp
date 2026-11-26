@@ -1,3 +1,5 @@
+#pragma once
+
 #include "openvino/pass/pass.hpp"
 
 namespace ov {
@@ -11,7 +13,8 @@ namespace pass {
 // when the growing axis is a spatial axis, and the reader no longer has to transpose the
 // whole accumulated state every token (that cost grows with context length, so it is the
 // larger win at depth for a model with several KV heads). Only rewrites states that still
-// match the frontend layout, so it no-ops if that layout ever changes.
+// match the frontend layout, so it no-ops if that layout ever changes. Must run after the pass that
+// creates the ReadValue/Assign pairs; GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT turns it off.
 class KVStateSeqAxis : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ov::frontend::ggml::pass::KVStateSeqAxis")

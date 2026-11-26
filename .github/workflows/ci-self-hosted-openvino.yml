@@ -27,8 +27,7 @@ on:
       '**/.cmake',
       'ggml/src/*',
       'ggml/src/ggml-cpu/**',
-      'ggml/src/ggml-openvino/**',
-      'ggml/src/ggml-openvino-ggml-frontend/**'
+      'ggml/src/ggml-openvino/**'
     ]
 
 cache-mode: none

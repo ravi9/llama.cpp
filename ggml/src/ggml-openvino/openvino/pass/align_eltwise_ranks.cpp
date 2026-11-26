@@ -5,6 +5,7 @@
 #include <openvino/op/constant.hpp>
 #include <openvino/op/divide.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/power.hpp>
 #include <openvino/op/sqrt.hpp>
 #include <openvino/op/subtract.hpp>
 #include <openvino/op/unsqueeze.hpp>
@@ -18,8 +19,9 @@ namespace pass {
 namespace {
 
 // True for an RMS-norm output, x * (1 / sqrt(mean(x^2) + eps)) as translate_rms_norm builds it, optionally
-// scaled by the norm weight.
-bool is_rms_norm_output(const ov::Output<ov::Node> & value, int depth = 1) {
+// scaled by the norm weight. With match_power, also x * pow(mean(x^2) + eps, -0.5), the form of the OpenVINO GGUF
+// frontend.
+bool is_rms_norm_output(const ov::Output<ov::Node> & value, bool match_power, int depth = 1) {
     const auto * node = value.get_node();
     if (!ov::is_type<ov::op::v1::Multiply>(node)) {
         return false;
@@ -29,7 +31,11 @@ bool is_rms_norm_output(const ov::Output<ov::Node> & value, int depth = 1) {
         if (ov::is_type<ov::op::v1::Divide>(src) && ov::is_type<ov::op::v0::Sqrt>(src->get_input_node_ptr(1))) {
             return true;
         }
-        if (depth > 0 && is_rms_norm_output(input, depth - 1)) {
+        if (match_power && ov::is_type<ov::op::v1::Power>(src) &&
+            ov::is_type<ov::op::v0::Constant>(src->get_input_node_ptr(1))) {
+            return true;
+        }
+        if (depth > 0 && is_rms_norm_output(input, match_power, depth - 1)) {
             return true;
         }
     }
@@ -38,10 +44,10 @@ bool is_rms_norm_output(const ov::Output<ov::Node> & value, int depth = 1) {
 
 }  // namespace
 
-AlignEltwiseOperandRanks::AlignEltwiseOperandRanks() {
+AlignEltwiseOperandRanks::AlignEltwiseOperandRanks(bool match_power_rms_norm) {
     auto eltwise_m = ov::pass::pattern::wrap_type<ov::op::v1::Add, ov::op::v1::Multiply, ov::op::v1::Subtract>();
 
-    const auto callback = [this](ov::pass::pattern::Matcher & m) {
+    const auto callback = [this, match_power_rms_norm](ov::pass::pattern::Matcher & m) {
         auto node = m.get_match_root();
         if (node->get_input_size() != 2) {
             return false;
@@ -70,7 +76,7 @@ AlignEltwiseOperandRanks::AlignEltwiseOperandRanks() {
         // The defect is with the norm output as the higher-rank operand. When the norm output is the
         // lower-rank one (gemma-3 adds it to a rank-4 residual), unsqueezing it puts the Unsqueeze between
         // `rms` and its post-op, and the GPU plugin then computes the layer wrongly.
-        if (is_rms_norm_output(shorter)) {
+        if (is_rms_norm_output(shorter, match_power_rms_norm)) {
             return false;
         }
         const int64_t diff = std::abs(lhs_rank.get_length() - rhs_rank.get_length());

@@ -147,6 +147,11 @@ bool ggml_openvino_is_static();
 bool ggml_openvino_kv_slice_enabled();
 // Static KV window base of GGML_OPENVINO_KV_SLICE, 0 = off.
 int ggml_openvino_kv_slice_base();
+// The same for static (NPU) graphs, whose prefill graph bakes the sliced length in. Only with a frontend that accepts
+// KV windows (ov_frontend_kv_windows).
+bool ggml_openvino_static_kv_slice_enabled();
+// GGML_OPENVINO_STATEFUL_EXECUTION: the KV cache is kept as OpenVINO state inside the model
+bool ggml_openvino_stateful_enabled();
 
 // On by default: back NPU buffers with Level Zero host memory; GGML_OPENVINO_NPU_L0_HOST_TENSORS=0 turns it off.
 bool ggml_openvino_npu_l0_host_tensors_enabled();
