@@ -2,7 +2,7 @@
 
 #include "../ggml-openvino-extra.h"
 #include "ggml-impl.h"
-#include "op/recurrent_replay_graph.hpp"
+#include "ggml-openvino/openvino/op/recurrent_replay_graph.hpp"
 #include "op_table.h"
 #include "utils.h"
 

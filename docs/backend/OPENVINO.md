@@ -124,7 +124,7 @@ cmake --build build\ReleaseOV --parallel
 </details>
 
 > [!NOTE]
-> To translate with the OpenVINO GGUF frontend instead of the default in-tree translator, add `-DGGML_OPENVINO_GGUF_FRONTEND=ON`; see [ggml/src/ggml-openvino-ggml-frontend/README.md](../../ggml/src/ggml-openvino-ggml-frontend/README.md).
+> To translate with the OpenVINO GGUF frontend instead of the default in-tree translator, add `-DGGML_OPENVINO_GGUF_FRONTEND=ON`; see [ggml/src/ggml-openvino/frontend-gguf/README.md](../../ggml/src/ggml-openvino/frontend-gguf/README.md).
 
 ### Run
 

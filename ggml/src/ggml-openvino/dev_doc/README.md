@@ -105,28 +105,37 @@ Notes:
 
 ## Source layout
 
+The backend is shared by two OpenVINO frontends, of which one is compiled in ([`frontend.h`](../frontend.h) is the seam):
+
+- `ggml-openvino.cpp`, `utils.*`, `ggml-decoder.*`, `supports-op.cpp`, `ggml-quants.*`, `model-cache.*`, `ggml-openvino-extra.*`, `device/`: buffers, graph analysis (`GgmlOvDecoder`), compilation, caching and inference, independent of the frontend. `supports-op.cpp` holds every `supports_op` rule (devices, numerics, graph patterns), so both frontends accept the same cases.
+- `openvino/`: post-conversion passes (`pass/`, `pass_registry/`), custom OpenVINO ops (`op/*.hpp`) and runtime info, shared by both frontends.
+- `frontend-ggml/`: the in-tree GGML-to-OpenVINO translator (default), its decoder adapter `GgmlOvLegacyDecoder` and its `supports_op` hook (the ops of its op table and the variants it does not translate).
+- `frontend-gguf/`: the OpenVINO GGUF frontend path (`GGML_OPENVINO_GGUF_FRONTEND=ON`), its decoder adapter `GgmlOvGgufDecoder` and its `supports_op` hook (its op list and the variants it does not translate). See [its README](../frontend-gguf/README.md).
+
 Backend files, relative to `ggml/src/ggml-openvino/`:
 
 | File | Content |
 |---|---|
 | `CMakeLists.txt` | Finds OpenVINO (Runtime, Threading) and OpenCL; builds every `*.cpp` file of the tree |
-| `ggml-openvino.cpp` | Backend, device and buffer interfaces; op support checks, including the replay op checks |
+| `ggml-openvino.cpp` | Backend, device and buffer interfaces |
+| `supports-op.cpp` | Op support checks, including the replay op checks |
 | `ggml-openvino-extra.cpp` | Variable registry (`env_vars[]`), value checks, device selection, requant policy, KV window helpers |
-| `ggml-decoder.cpp` | `GgmlOvDecoder`: finds inputs, weights and KV cache; dynamic dimensions, control inputs, output names, `cgraph_ov.txt` |
+| `ggml-decoder.cpp` | `GgmlOvDecoder`: finds inputs, weights and KV cache; dynamic dimensions, graph inputs and outputs, `cgraph_ov.txt` |
+| `frontend-ggml/legacy-decoder.cpp` | `GgmlOvLegacyDecoder`: control inputs, output names and op cases of the in-tree translator |
 | `utils.cpp` | `ov_graph_compute()`: compute-branch filtering, static, dynamic and naive paths, compiled reuse, binding, replay writeback |
 | `model-cache.cpp` | Compiled model cache on disk: fingerprint, `cache_settings[]`, manifest, NPU weights file, source file identity |
 | `ggml-quants.cpp` | Extraction and requantization of the GGUF weights |
 | `device/npu_config.cpp` | NPU plugin properties: prefill, decode, GDN and MoE compile configs |
 | `device/npu_quant_policy.cpp` | NPU weight layouts and the token embedding layout |
-| `openvino/frontend.cpp` | `FrontEnd::convert()`: runs a `TranslateSession` with the op table |
-| `openvino/input_model.cpp` | `InputModel`: gives the decoder to the frontend |
-| `openvino/decoder.h` | `GgmlDecoder`: the decoder interface that the translators read; `GgmlOvDecoder` implements it |
-| `openvino/node_context.h` | `NodeContext`: inputs, outputs and op parameters of one node, for a translator |
-| `openvino/op_table.cpp` | `get_supported_ops()`: GGML op name to translator |
-| `openvino/translate_session.cpp` | `translate_graph()`: model construction, sampling aliases, replay `Assign` sinks; `apply_transformations()` |
-| `openvino/recurrent_replay_fusion.cpp` | `RecurrentReplayFusion`: GGML replay group recognition and standard-op replay translation |
-| `openvino/utils.cpp` | Helpers for the translators: view inputs, KQ masks, RoPE sin/cos, compressed row gather |
-| `openvino/op/` | One translator for each GGML op. `recurrent_replay_graph.hpp` emits the replay pattern. |
+| `frontend-ggml/frontend.cpp` | `FrontEnd::convert()`: runs a `TranslateSession` with the op table |
+| `frontend-ggml/input_model.cpp` | `InputModel`: gives the decoder to the frontend |
+| `frontend-ggml/decoder.h` | `GgmlDecoder`: the decoder interface that the translators read; `GgmlOvLegacyDecoder` implements it |
+| `frontend-ggml/node_context.h` | `NodeContext`: inputs, outputs and op parameters of one node, for a translator |
+| `frontend-ggml/op_table.cpp` | `get_supported_ops()`: GGML op name to translator |
+| `frontend-ggml/translate_session.cpp` | `translate_graph()`: model construction, sampling aliases, replay `Assign` sinks; `apply_transformations()` |
+| `frontend-ggml/recurrent_replay_fusion.cpp` | `RecurrentReplayFusion`: GGML replay group recognition and standard-op replay translation |
+| `frontend-ggml/utils.cpp` | Helpers for the translators: view inputs, KQ masks, RoPE sin/cos, compressed row gather |
+| `frontend-ggml/op/` | One translator for each GGML op. `openvino/op/recurrent_replay_graph.hpp` emits the replay pattern. |
 | `openvino/pass/` | OpenVINO graph passes, for example `keep_cache_results.cpp` for the KV-only prefill |
 | `openvino/pass_registry/pipeline.h` | Pass pipeline order: common passes, device passes, execution passes |
 | `openvino/pass_registry/common.cpp` | Passes for every device, and the execution passes (stateful KV, static shapes) |

@@ -2,15 +2,15 @@
 
 #include "ggml-impl.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
-#include "ggml-openvino/openvino/node_context.h"
-#include "ggml-openvino/openvino/utils.h"
+#include "ggml-openvino/frontend-ggml/node_context.h"
+#include "ggml-openvino/frontend-ggml/utils.h"
 #include "input_model.h"
 #include "paged_gdn_fusion.h"
 #include "recurrent_replay_fusion.h"
-#include "pass/mark_decompression_convert_constant_folding.h"
-#include "pass/mark_dequantization_subgraph.h"
-#include "pass_registry/pipeline.h"
-#include "rt_info/weightless_caching_attributes.hpp"
+#include "ggml-openvino/openvino/pass/mark_decompression_convert_constant_folding.h"
+#include "ggml-openvino/openvino/pass/mark_dequantization_subgraph.h"
+#include "ggml-openvino/openvino/pass_registry/pipeline.h"
+#include "ggml-openvino/openvino/rt_info/weightless_caching_attributes.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -530,7 +530,10 @@ std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<M
     {
         ov::pass::Manager manager;
         manager.set_per_pass_validation(true);
-        const auto traits = pipeline::analyze_graph(*ggml_model_decoder);
+        const bool kv_only_outputs = ggml_model_decoder->is_kv_only_outputs();
+        const auto traits = pipeline::analyze_graph(
+            ggml_model_decoder->is_static(), ggml_model_decoder->is_stateful(), kv_only_outputs,
+            kv_only_outputs ? ggml_model_decoder->get_cache_output_names() : std::set<std::string>{});
         ov::pass::MakeStateful::ParamResPairs kv_param_res_pairs;
         if (traits.is_stateful) {
             kv_param_res_pairs = get_kv_param_res_pairs(model, ggml_model_decoder->get_kv_param_res_names());
