@@ -1016,6 +1016,8 @@ build\ReleaseOV\bin\llama-simple.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.
     - **Workaround:** `GGML_OPENVINO_MOE_OP=0`. Output is correct, but prompt processing is much slower.
   - `GGML_OPENVINO_GPU_CONFIG="INFERENCE_PRECISION_HINT=f32"` fails to compile.
 - `llama-perplexity` with MoE models: set `-b` to the same value as `-c`, so that each batch holds one sequence.
+- Qwen3-VL image input on a 16 GB system: the default `-ub 512` runs out of memory. See [Multimodal](../../ggml/src/ggml-openvino/README.md#multimodal).
+  - **Workaround:** `-ub 128` or `--image-max-tokens 256`.
 
 **NPU-specific**
 
