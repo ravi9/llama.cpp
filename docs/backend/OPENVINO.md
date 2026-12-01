@@ -161,6 +161,7 @@ The models below were tested with `llama-cli` and `Q4_K_M` files on an Intel® C
 | [bartowski/Qwen_Qwen3-1.7B-Q4_K_M](https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF) | ✓ | ✓ | ✓ |
 | [Qwen/Qwen3-4B-Q4_K_M](https://huggingface.co/Qwen/Qwen3-4B-GGUF) | ✓ | ✓ | ✓ |
 | [lm-kit/Qwen3-8B-Q4_K_M](https://huggingface.co/lm-kit/qwen-3-8b-instruct-gguf) | ✓ | ✓ | ✓ |
+| [unsloth/Qwen3-VL-4B-Instruct-Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF) | ✓ | ✓ | ✓ |
 | [bartowski/Qwen_Qwen3.5-0.8B-Q4_K_M](https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF) | ✓ | ✓ | ✓ |
 | [bartowski/Qwen_Qwen3.5-2B-Q4_K_M](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF) | ✓ | ✓ | ✓ |
 | [bartowski/Qwen_Qwen3.5-4B-Q4_K_M](https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF) | ✓ | ✓ | ✓ |
@@ -991,6 +992,11 @@ build\ReleaseOV\bin\llama-simple.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.
 
 - Llama.cpp OpenVINO backend currently supports a subset of GGML ops. Unsupported ops or unsupported op shapes/cases fail during OpenVINO translation.
 - Image input is experimental: Qwen3.5 and Gemma 4 E2B image input runs on CPU and GPU, and fails on the NPU. See [Multimodal](../../ggml/src/ggml-openvino/README.md#multimodal). Audio input is a work in progress.
+- Qwen3-VL image input ([Multimodal](../../ggml/src/ggml-openvino/README.md#multimodal)):
+  - CPU: needs a 32 GB system (peak about 14 GB of RAM).
+  - GPU on a 16 GB system: the default `-ub 512` runs out of memory.
+    - **Workaround:** `-ub 128` or `--image-max-tokens 256`.
+  - NPU: work in progress.
 - Embedding models: reranking models are not validated.
 - Llama.cpp tool coverage across CPU/GPU/NPU is not uniform.
 - Mamba-based models (e.g. Falcon-H1): `llama-perplexity` with several sequences per batch fails; set `-b` to the same value as `-c`. GPU accuracy is slightly lower than CPU.
@@ -1016,8 +1022,6 @@ build\ReleaseOV\bin\llama-simple.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.
     - **Workaround:** `GGML_OPENVINO_MOE_OP=0`. Output is correct, but prompt processing is much slower.
   - `GGML_OPENVINO_GPU_CONFIG="INFERENCE_PRECISION_HINT=f32"` fails to compile.
 - `llama-perplexity` with MoE models: set `-b` to the same value as `-c`, so that each batch holds one sequence.
-- Qwen3-VL image input on a 16 GB system: the default `-ub 512` runs out of memory. See [Multimodal](../../ggml/src/ggml-openvino/README.md#multimodal).
-  - **Workaround:** `-ub 128` or `--image-max-tokens 256`.
 
 **NPU-specific**
 
