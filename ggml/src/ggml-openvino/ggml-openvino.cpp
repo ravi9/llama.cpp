@@ -343,8 +343,62 @@ ov_weight_buffer & ov_weight_buffer_of(ov_weight_buffer_registry & reg, void * d
     return reg.buffers.back();
 }
 
-#ifdef __linux__
-bool ov_read_file(int fd, uint64_t offset, uint8_t * dst, size_t size) {
+#ifdef _WIN32
+using ov_file = HANDLE;
+const ov_file ov_no_file = INVALID_HANDLE_VALUE;
+
+// |path| is UTF-8 (ggml_openvino_find_source_mapping)
+ov_file ov_open_file(const std::string & path) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), nullptr, 0);
+    if (n <= 0) {
+        return ov_no_file;
+    }
+    std::wstring wpath(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), wpath.data(), n);
+    return CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+void ov_close_file(ov_file file) {
+    CloseHandle(file);
+}
+
+std::string ov_file_error() {
+    return "error " + std::to_string(GetLastError());
+}
+
+bool ov_read_file(ov_file file, uint64_t offset, uint8_t * dst, size_t size) {
+    while (size > 0) {
+        OVERLAPPED at = {};
+        at.Offset = static_cast<DWORD>(offset);
+        at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        DWORD n = 0;
+        if (!ReadFile(file, dst, static_cast<DWORD>(std::min<size_t>(size, 1u << 30)), &n, &at) || n == 0) {
+            return false;
+        }
+        dst += n;
+        offset += n;
+        size -= n;
+    }
+    return true;
+}
+#elif defined(__linux__)
+using ov_file = int;
+const ov_file ov_no_file = -1;
+
+ov_file ov_open_file(const std::string & path) {
+    return open(path.c_str(), O_RDONLY | O_CLOEXEC);
+}
+
+void ov_close_file(ov_file fd) {
+    close(fd);
+}
+
+std::string ov_file_error() {
+    return strerror(errno);
+}
+
+bool ov_read_file(ov_file fd, uint64_t offset, uint8_t * dst, size_t size) {
     while (size > 0) {
         const ssize_t n = pread(fd, dst, size, (off_t) offset);
         if (n <= 0) {
@@ -363,12 +417,12 @@ bool ov_read_file(int fd, uint64_t offset, uint8_t * dst, size_t size) {
 
 // Write the released buffers again from the model files. Call with reg.mutex held.
 bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
-#ifdef __linux__
-    std::vector<int> fds(reg.files.size(), -1);
-    auto close_fds = [&fds]() {
-        for (int fd : fds) {
-            if (fd >= 0) {
-                close(fd);
+#if defined(__linux__) || defined(_WIN32)
+    std::vector<ov_file> files(reg.files.size(), ov_no_file);
+    auto close_files = [&files]() {
+        for (ov_file f : files) {
+            if (f != ov_no_file) {
+                ov_close_file(f);
             }
         }
     };
@@ -378,21 +432,30 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
         if (!b.released) {
             continue;
         }
+#    ifdef _WIN32
+        // the release decommitted the pages; commit them again (they read as zero) before writing
+        if (VirtualAlloc(b.data, b.size, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+            GGML_LOG_ERROR("%s: cannot commit %zu MB of host weights: %s\n", __func__, b.size / 1024 / 1024,
+                           ov_file_error().c_str());
+            close_files();
+            return false;
+        }
+#    endif
         for (const auto & w : b.writes) {
             const auto & file = reg.files[w.file];
-            if (fds[w.file] < 0) {
-                fds[w.file] = open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
-                if (fds[w.file] < 0 || ggml_openvino_file_identity(fds[w.file]) != file.identity) {
+            if (files[w.file] == ov_no_file) {
+                files[w.file] = ov_open_file(file.path);
+                if (files[w.file] == ov_no_file || ggml_openvino_file_identity(files[w.file]) != file.identity) {
                     GGML_LOG_ERROR("%s: %s is missing or changed since the model was loaded\n", __func__,
                                    file.path.c_str());
-                    close_fds();
+                    close_files();
                     return false;
                 }
             }
             src.resize(w.size);
-            if (!ov_read_file(fds[w.file], w.file_offset, src.data(), w.size)) {
-                GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, file.path.c_str(), strerror(errno));
-                close_fds();
+            if (!ov_read_file(files[w.file], w.file_offset, src.data(), w.size)) {
+                GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, file.path.c_str(), ov_file_error().c_str());
+                close_files();
                 return false;
             }
             if (w.processed) {
@@ -400,7 +463,7 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
                     process_weight_tensor(w.tensor, src.data(), w.tensor->data);
                 } catch (const std::exception & e) {
                     GGML_LOG_ERROR("%s: failed to process weight tensor %s: %s\n", __func__, w.tensor->name, e.what());
-                    close_fds();
+                    close_files();
                     return false;
                 }
             } else {
@@ -410,7 +473,7 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
         }
         b.released = false;
     }
-    close_fds();
+    close_files();
     if (total > 0) {
         GGML_LOG_INFO("%s: wrote %zu MB of host weights again from the model file\n", __func__, total / 1024 / 1024);
     }
@@ -434,6 +497,12 @@ static void ggml_openvino_record_weight_write(ggml_backend_buffer_t buffer,
     std::lock_guard<std::mutex> lock(reg.mutex);
     auto & b = ov_weight_buffer_of(reg, ctx->data, ctx->size);
     ctx->weight_registered = true;
+#ifdef _WIN32
+    // the caller writes into the buffer next, and a released buffer is decommitted here
+    if (b.released && !ov_restore_weight_buffers(reg)) {
+        GGML_ABORT("ggml-openvino: cannot write the released host weights again");
+    }
+#endif
     const ggml_openvino_source_mapping * m = data != nullptr && !ggml_backend_buffer_is_host(buffer) ?
                                                  ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) :
                                                  nullptr;
@@ -471,21 +540,42 @@ void ggml_openvino_release_weight_buffers() {
     }
     size_t total = 0;
     size_t count = 0;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
+#    ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+#    else
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+#    endif
     for (auto & b : reg.buffers) {
         if (b.released || !b.restorable) {
             continue;
         }
-        // Align down/up to page boundaries so madvise only drops whole pages
-        // fully owned by this buffer.
-        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+#    ifdef _WIN32
+        // only a buffer that alloc_buffer got from VirtualAlloc can be decommitted
+        MEMORY_BASIC_INFORMATION memory;
+        if (VirtualQuery(b.data, &memory, sizeof(memory)) != sizeof(memory) || memory.Type != MEM_PRIVATE ||
+            memory.AllocationBase != b.data) {
+            continue;
+        }
+#    endif
+        // Align down/up to page boundaries so only whole pages
+        // fully owned by this buffer are dropped.
         const uintptr_t ustart = reinterpret_cast<uintptr_t>(b.data);
         const size_t offset_to_page = (page - (ustart & (page - 1))) & (page - 1);
         if (b.size > offset_to_page) {
             const size_t aligned_len = (b.size - offset_to_page) & ~(page - 1);
             if (aligned_len > 0) {
                 char * astart = static_cast<char *>(b.data) + offset_to_page;
-                if (madvise(astart, aligned_len, MADV_DONTNEED) == 0) {
+#    ifdef _WIN32
+                // Decommit, not DiscardVirtualMemory: the pages leave the commit charge as well as the working
+                // set. Until the restore commits them again, touching them faults instead of reading zeros.
+                const bool dropped = VirtualFree(astart, aligned_len, MEM_DECOMMIT) != 0;
+#    else
+                const bool dropped = madvise(astart, aligned_len, MADV_DONTNEED) == 0;
+#    endif
+                if (dropped) {
                     total += aligned_len;
                     b.released = true;
                     count++;
