@@ -208,9 +208,6 @@ static bool rewrite_stateful_masks(const std::shared_ptr<ov::Model> & model) {
     return true;
 }
 
-// The GGUF frontend converts to a stateless model; a stateful execution is opted into by the caller,
-// which registers the KV-cache rewrite (and the mask rewrite that goes with it) as extensions.
-
 // The GGUF frontend converts to a stateless model; a stateful execution is opted into by the caller, which registers
 // the KV-cache rewrite (and the mask rewrite that goes with it) as extensions. A naive graph converts the same way.
 std::shared_ptr<ov::Model> ov_frontend_convert(const std::shared_ptr<GgmlOvDecoder> & decoder, bool naive) {

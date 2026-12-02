@@ -10,6 +10,7 @@ message(STATUS "Found OpenVINO: ${OpenVINO_DIR} (found version \"${OpenVINO_VERS
 # The backend is the same for every frontend; frontend.h is the seam to the OpenVINO frontend that converts ggml graphs,
 # and exactly one implementation is built: the in-tree translator in frontend-ggml/ (default), or the OpenVINO GGUF
 # frontend in frontend-gguf/ with GGML_OPENVINO_GGUF_FRONTEND=ON.
+option(GGML_OPENVINO_GGUF_FRONTEND "ggml: OPENVINO backend translates graphs with the OpenVINO GGUF frontend (needs openvino::frontend::gguf) instead of the in-tree legacy translator" OFF)
 if (GGML_OPENVINO_GGUF_FRONTEND)
     if (NOT TARGET openvino::frontend::gguf)
         message(FATAL_ERROR "GGML_OPENVINO_GGUF_FRONTEND=ON requires the OpenVINO GGUF frontend target "
