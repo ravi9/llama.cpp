@@ -18,7 +18,7 @@
 // index-based node accessors of ov::frontend::ggml::GgmlDecoder. The graph analysis is in ../ggml-decoder.cpp.
 
 void GgmlOvLegacyDecoder::on_model_inputs_computed() {
-    // Active recurrent row map of a fused GPU recurrence (see recurrent_cache_fusion.cpp)
+    // Active recurrent row map of a fused GPU recurrence
     if (!m_naive && !m_is_static && !m_is_stateful && !m_model_is_splitted && ggml_openvino_is_gpu() &&
         m_compute_params.s_copy_active_slot_len > 0) {
         const ggml_tensor * rows = nullptr;
