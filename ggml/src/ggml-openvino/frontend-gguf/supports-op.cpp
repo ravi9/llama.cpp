@@ -7,8 +7,9 @@
 #include <string>
 #include <unordered_set>
 
-// The OpenVINO GGUF frontend's part of supports_op(): the ggml ops it translates and the variants it does not
-// handle. The rules shared by both frontends are in ../supports-op.cpp.
+// The OpenVINO GGUF frontend's part of supports_op(): the ggml ops it translates, and only the variants that would
+// crash. The rules shared by both frontends are in ../supports-op.cpp; any other variant the frontend does not convert
+// fails at graph conversion instead of being reported unsupported.
 
 ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
     // ggml operations the OpenVINO GGUF frontend translates; keep in step with the frontend's op table
@@ -38,42 +39,10 @@ ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
         return {false, "op " + op_type + " is not supported"};
     }
 
-    switch (op->op) {
-    case GGML_OP_SET: {
-        // the frontend SET writes src1 as one contiguous range of dst, so the dst view must be contiguous
-        size_t expected = ggml_type_size(op->type);
-        for (int i = 1; i < GGML_MAX_DIMS; i++) {
-            expected *= op->src[1]->ne[i - 1];
-            if (op->src[1]->ne[i] > 1 && static_cast<size_t>(op->op_params[i - 1]) != expected) {
-                return {false, "SET into a non-contiguous region of dst is not supported"};
-            }
-        }
-        break;
-    }
-    case GGML_OP_GET_ROWS: {
-        if (op->ne[3] != 1) {
-            return {false, "GET_ROWS with ne[3] != 1 (ne[3]=" + std::to_string(op->ne[3]) + ") is not supported"};
-        }
-        break;
-    }
-    case GGML_OP_SET_ROWS: {
-        // the frontend SET_ROWS writes rows of a 2-D destination from one flat row index list
-        if (op->ne[2] != 1 || op->ne[3] != 1) {
-            return {false, "SET_ROWS into a destination with ne[2] or ne[3] != 1 is not supported"};
-        }
-        if (ggml_is_quantized(op->type)) {
-            return {false, "SET_ROWS to quantized destination is not supported"};
-        }
-        break;
-    }
-    case GGML_OP_GATED_DELTA_NET: {
-        if (op->op_params[0] > 1) {
-            return {false, "GATED_DELTA_NET with rollback snapshots (K > 1) is not supported"};
-        }
-        break;
-    }
-    default:
-        break;
+    // the frontend's GET_ROWS gathers only with ne[3] == 1; with ne[3] > 1 it outputs a larger tensor than ggml's, and
+    // copying it out overruns the ggml buffer
+    if (op->op == GGML_OP_GET_ROWS && op->ne[3] != 1) {
+        return {false, "GET_ROWS with ne[3] != 1 (ne[3]=" + std::to_string(op->ne[3]) + ") is not supported"};
     }
     return {true, ""};
 }
