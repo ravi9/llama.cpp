@@ -1,5 +1,7 @@
 #include "ggml-openvino-extra.h"
 
+#include "frontend.h"
+
 #include "device/npu_config.h"
 #include "device/npu_quant_policy.h"
 #include "ggml-impl.h"
@@ -178,6 +180,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_KV_SCATTER_ELEMENTS", env_type::BOOL},
     {"GGML_OPENVINO_MANUAL_GQA_ATTN", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN", env_type::BOOL},
+    {"GGML_OPENVINO_DISABLE_SCALE_REORDER", env_type::BOOL},
     {"GGML_OPENVINO_MOE_OP", env_type::BOOL},
     {"GGML_OPENVINO_EXACT_ZERO_POINT", env_type::BOOL},
     {"GGML_OPENVINO_MEMORY_OPTIMIZE", env_type::BOOL},
@@ -642,6 +645,10 @@ bool ggml_openvino_is_gpu() {
     return has_prefix(ggml_openvino_get_device_name(), "GPU");
 }
 
+bool ggml_openvino_stateful_enabled() {
+    return ggml_openvino_getenv_int("GGML_OPENVINO_STATEFUL_EXECUTION") != 0;
+}
+
 int ggml_openvino_kv_slice_base() {
     const int value = ggml_openvino_getenv_int("GGML_OPENVINO_KV_SLICE", 1);
     return value <= 0 ? 0 : value == 1 ? 1024 : value;
@@ -649,6 +656,10 @@ int ggml_openvino_kv_slice_base() {
 
 bool ggml_openvino_kv_slice_enabled() {
     return ggml_openvino_kv_slice_base() > 0;
+}
+
+bool ggml_openvino_static_kv_slice_enabled() {
+    return ov_frontend_kv_windows() && ggml_openvino_kv_slice_enabled();
 }
 
 bool ggml_openvino_npu_fast_mask_enabled() {
@@ -660,7 +671,8 @@ bool ggml_openvino_npu_l0_host_tensors_enabled() {
 }
 
 bool ggml_openvino_npu_hfa_prefill_enabled() {
-    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HFA_PREFILL") != 0;
+    return ggml_openvino_is_npu() && ov_frontend_kv_windows() &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HFA_PREFILL") != 0;
 }
 
 bool ggml_openvino_npu_decode_unfold_enabled() {
@@ -668,7 +680,7 @@ bool ggml_openvino_npu_decode_unfold_enabled() {
 }
 
 int ggml_openvino_npu_decode_bucket() {
-    if (!ggml_openvino_is_npu()) {
+    if (!ggml_openvino_is_npu() || !ov_frontend_kv_windows()) {
         return 0;
     }
     return ggml_openvino_getenv_int("GGML_OPENVINO_NPU_BLOB_PREBUILD", 1) != 0 ? ggml_openvino_kv_slice_base() : 0;
@@ -700,7 +712,7 @@ bool ggml_openvino_npu_kv_on_demand_enabled() {
 
 bool ggml_openvino_npu_kv_head_major_enabled() {
     return ggml_openvino_npu_kv_on_demand_enabled() && ggml_openvino_npu_decode_bucket() > 0 &&
-           ggml_openvino_kv_slice_enabled();
+           ggml_openvino_static_kv_slice_enabled();
 }
 
 bool ggml_openvino_npu_host_gather_enabled() {

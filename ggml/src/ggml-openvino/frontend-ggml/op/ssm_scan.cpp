@@ -6,7 +6,7 @@
 #include "../node_context.h"
 #include "../op_table.h"
 #include "../utils.h"
-#include "selective_ssm.hpp"
+#include "ggml-openvino/openvino/op/selective_ssm.hpp"
 
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>

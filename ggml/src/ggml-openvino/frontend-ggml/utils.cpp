@@ -1,5 +1,6 @@
 #include "utils.h"
 
+#include "ggml-openvino/ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
 
@@ -57,29 +58,7 @@ ov::Output<Node> vision_reshape_target(const NodeContext & context) {
 }
 
 std::vector<float> bilinear_antialias_projection(size_t input_size, size_t output_size, bool transpose) {
-    std::vector<float> weights(input_size * output_size, 0.0f);
-    const float scale = static_cast<float>(output_size) / input_size;
-    const float support = std::max(1.0f, 1.0f / scale);
-    const float invscale = 1.0f / support;
-    for (size_t out = 0; out < output_size; ++out) {
-        const float center = (static_cast<float>(out) + 0.5f) / scale;
-        const auto start = static_cast<int64_t>(center - support + 0.5f);
-        const auto end = static_cast<int64_t>(center + support + 0.5f);
-        const size_t begin = start > 0 ? static_cast<size_t>(start) : 0;
-        const size_t finish = end > 0 ? std::min<size_t>(end, input_size) : 0;
-        float sum = 0.0f;
-        for (size_t in = begin; in < finish; ++in) {
-            const float weight = std::max(1.0f - std::abs((static_cast<float>(in) - center + 0.5f) * invscale), 0.0f);
-            weights[transpose ? in * output_size + out : out * input_size + in] = weight;
-            sum += weight;
-        }
-        if (sum > 0.0f) {
-            for (size_t in = begin; in < finish; ++in) {
-                weights[transpose ? in * output_size + out : out * input_size + in] /= sum;
-            }
-        }
-    }
-    return weights;
+    return GgmlOvDecoder::bilinear_antialias_projection(input_size, output_size, transpose);
 }
 
 void num_inputs_check(const NodeContext & context, size_t min_inputs, size_t max_inputs) {

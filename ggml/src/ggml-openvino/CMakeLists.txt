@@ -7,15 +7,42 @@ find_package(OpenCL REQUIRED)
 
 message(STATUS "Found OpenVINO: ${OpenVINO_DIR} (found version \"${OpenVINO_VERSION}\")")
 
+# The backend is the same for every frontend; frontend.h is the seam to the OpenVINO frontend that converts ggml graphs,
+# and exactly one implementation is built: the in-tree translator in frontend-ggml/ (default), or the OpenVINO GGUF
+# frontend in frontend-gguf/ with GGML_OPENVINO_GGUF_FRONTEND=ON.
+option(GGML_OPENVINO_GGUF_FRONTEND "ggml: OPENVINO backend translates graphs with the OpenVINO GGUF frontend (needs openvino::frontend::gguf) instead of the in-tree legacy translator" OFF)
+if (GGML_OPENVINO_GGUF_FRONTEND)
+    if (NOT TARGET openvino::frontend::gguf)
+        message(FATAL_ERROR "GGML_OPENVINO_GGUF_FRONTEND=ON requires the OpenVINO GGUF frontend target "
+                            "openvino::frontend::gguf, which this OpenVINO (${OpenVINO_DIR}) does not provide. "
+                            "Use an OpenVINO build that includes the GGUF frontend, or configure with "
+                            "-DGGML_OPENVINO_GGUF_FRONTEND=OFF to use the in-tree translator.")
+    endif()
+    set(GGML_OPENVINO_FRONTEND_DIR frontend-gguf)
+else()
+    set(GGML_OPENVINO_FRONTEND_DIR frontend-ggml)
+endif()
+message(STATUS "OpenVINO backend: converting graphs with ${GGML_OPENVINO_FRONTEND_DIR}/")
+
 file(GLOB_RECURSE GGML_HEADERS_OPENVINO "*.h" "*.hpp")
 file(GLOB_RECURSE GGML_SOURCES_OPENVINO "*.cpp")
+# only the selected frontend
+list(FILTER GGML_HEADERS_OPENVINO EXCLUDE REGEX "/frontend-(ggml|gguf)/")
+list(FILTER GGML_SOURCES_OPENVINO EXCLUDE REGEX "/frontend-(ggml|gguf)/")
+file(GLOB_RECURSE GGML_HEADERS_OPENVINO_FRONTEND "${GGML_OPENVINO_FRONTEND_DIR}/*.h" "${GGML_OPENVINO_FRONTEND_DIR}/*.hpp")
+file(GLOB_RECURSE GGML_SOURCES_OPENVINO_FRONTEND "${GGML_OPENVINO_FRONTEND_DIR}/*.cpp")
 
 ggml_add_backend_library(ggml-openvino
     ${GGML_SOURCES_OPENVINO}
     ${GGML_HEADERS_OPENVINO}
+    ${GGML_SOURCES_OPENVINO_FRONTEND}
+    ${GGML_HEADERS_OPENVINO_FRONTEND}
 )
 
 target_link_libraries(ggml-openvino PRIVATE openvino::runtime openvino::threading OpenCL::OpenCL)
+if (GGML_OPENVINO_GGUF_FRONTEND)
+    target_link_libraries(ggml-openvino PRIVATE openvino::frontend::gguf)
+endif()
 
 # the OpenVINO RTTI macros take one argument and leave __VA_ARGS__ empty, which -Wpedantic reports
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
