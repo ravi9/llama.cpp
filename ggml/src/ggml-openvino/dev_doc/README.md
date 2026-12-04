@@ -52,6 +52,12 @@ Backend files, relative to `ggml/src/ggml-openvino/`, and OpenVINO GPU plugin pa
 | `openvino/pass/` | OpenVINO graph passes, for example `keep_cache_results.cpp` for the KV-only prefill |
 | OV `recurrent_replay_fusion.cpp` and `recurrent_cache_replay` | Structural matching, writable-input validation, source staging and GPU computation |
 
+## MXFP4 expert weights
+
+MXFP4 expert weights are extracted once during loading into backend-buffer planes: 16 bytes of adjacent F4 pairs and one F32 scale (4 bytes) per 32 weights, with an aligned scale-plane offset. The raw 17-byte blocks are not retained in the regular backend weight buffer. The fallback graph and GPU conversion pass share these planes; the pass only creates Constant views and graph nodes, without allocating or converting weight data.
+
+Non-backend weights and self-contained-blob paths that preserve raw bytes still require separate extracted storage. Source GGUF mappings can also remain mapped; load-time extraction does not unmap those files.
+
 ## Compiled model cache
 
 `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` exports compiled graphs. Commands: [Compiled model cache](COOKBOOK.md#compiled-model-cache).
