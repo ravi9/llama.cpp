@@ -2984,6 +2984,14 @@ static const struct ggml_backend_device_i ggml_backend_openvino_device_interface
     /* .event_synchronize    = */ NULL,
 };
 
+static bool ggml_backend_openvino_dev_is_selected(ggml_backend_dev_t dev) {
+    if (dev == nullptr || dev->iface.get_name != ggml_backend_openvino_device_get_name) {
+        return false;
+    }
+    ggml_backend_openvino_device_context * ctx = (ggml_backend_openvino_device_context *) dev->context;
+    return ggml_openvino_is_selected_device(ctx->ov_name);
+}
+
 namespace {
 struct ggml_backend_openvino_reg_context {
     std::vector<ggml_backend_dev_t> devices;
@@ -3006,11 +3014,19 @@ static ggml_backend_dev_t ggml_backend_openvino_reg_get_device(ggml_backend_reg_
     return ctx->devices[index];
 }
 
+static void * ggml_backend_openvino_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    GGML_UNUSED(reg);
+    if (name != nullptr && strcmp(name, "ggml_backend_openvino_dev_is_selected") == 0) {
+        return (void *) ggml_backend_openvino_dev_is_selected;
+    }
+    return NULL;
+}
+
 static const struct ggml_backend_reg_i ggml_backend_openvino_reg_interface = {
     /* .get_name         = */ ggml_backend_openvino_reg_get_name,
     /* .get_device_count = */ ggml_backend_openvino_reg_get_device_count,
     /* .get_device       = */ ggml_backend_openvino_reg_get_device,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_openvino_reg_get_proc_address,
 };
 
 static void ggml_openvino_init() {

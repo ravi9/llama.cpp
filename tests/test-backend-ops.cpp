@@ -33,6 +33,7 @@
 #include <ctime>
 #include <future>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -17357,10 +17358,21 @@ int main(int argc, char ** argv) {
             continue;
         }
 
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        using ggml_backend_openvino_dev_is_selected_t = bool (*)(ggml_backend_dev_t);
+        auto ggml_backend_openvino_dev_is_selected_fn = reg ?
+            (ggml_backend_openvino_dev_is_selected_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_openvino_dev_is_selected") :
+            nullptr;
+        if (backend_filter == NULL && ggml_backend_openvino_dev_is_selected_fn && !ggml_backend_openvino_dev_is_selected_fn(dev)) {
+            output_printer->print_backend_init(backend_init_info(
+                i, ggml_backend_dev_count(), ggml_backend_dev_name(dev), true, "Skipping unselected OpenVINO device"));
+            n_ok++;
+            continue;
+        }
+
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, NULL));
         GGML_ASSERT(backend != NULL);
 
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
         if (ggml_backend_set_n_threads_fn) {
             ggml_backend_set_n_threads_fn(backend.get(), std::max<int>(1, N_THREADS/2));
