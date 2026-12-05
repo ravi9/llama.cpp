@@ -145,10 +145,6 @@ OutputVector translate_unary_expm1(const NodeContext & context) {
 OutputVector translate_unary_softplus(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
 
-    if (ggml_openvino_getenv_int("GGML_OPENVINO_NATIVE_SOFTPLUS") != 0) {
-        return translate_1to1_match_1_input<ov::op::v4::SoftPlus>(context);
-    }
-
     auto input = process_view_input_new(context, 0);
     const auto element_type = input.get_element_type();
     auto one = ov::op::v0::Constant::create(element_type, ov::Shape{}, {1.0f});
