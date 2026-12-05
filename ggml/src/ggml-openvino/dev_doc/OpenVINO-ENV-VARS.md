@@ -206,6 +206,7 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_GDN_NATIVE_STATE` | NPU | Boolean | `0` | Keep the `GATED_DELTA_NET` state in the layout of the OpenVINO op instead of the GGML layout. |
 | `GGML_OPENVINO_NPU_DECODE_UNFOLD` | NPU | Boolean | `0` | Set `NPUW_UNFOLD_IREQS=YES` on the decode graph only. |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND` | NPU | Boolean | `0` | Keep the ggml KV buffer non-resident and bind per-layer storage that grows with the rows in use. |
+| `GGML_OPENVINO_ZP_CORRECTION` | GPU | Boolean | `0` | Keep the integer zero point of dense asymmetric weights and add the rounding error back in `MUL_MAT`. See the notes. |
 Notes:
 
 - `GGML_OPENVINO_ENABLE_FALLBACK`: by default, the backend treats every graph as a complete model graph. Partial graphs do not use the compiled model cache.
@@ -220,6 +221,7 @@ Notes:
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD` has no effect on graphs with a MoE block, which get `NPUW_UNFOLD_IREQS=NO`.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND`: with it, a large `-c` costs memory only for the context that is reached. `llama-perplexity` fails with it.
 - The KV layout of `GGML_OPENVINO_NPU_KV_ON_DEMAND`: [KV windows on the NPU](README.md#kv-windows-on-the-npu).
+- `GGML_OPENVINO_ZP_CORRECTION`: the compressed MatMul of the GPU plugin needs an integer zero point. The rounding error of each group of 32 is stored as an i8 weight and added back as a small extra MatMul. Almost as accurate as `GGML_OPENVINO_EXACT_ZERO_POINT=1`, which moves these MatMuls to slower kernels, but slower than the default.
 ## Deprecated: stateful execution
 
 The variable below applies only to stateful execution (`GGML_OPENVINO_STATEFUL_EXECUTION=1`), which is deprecated. See [Deprecated](../../../../docs/backend/OPENVINO.md#deprecated).
