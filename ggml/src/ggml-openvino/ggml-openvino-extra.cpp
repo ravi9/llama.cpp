@@ -187,7 +187,6 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_LOG_SUPPORTS_OP", env_type::INT},
     {"GGML_OPENVINO_DIAG_GRAPH_IO", env_type::BOOL},
     {"GGML_OPENVINO_LOG_SWA_LAYERS", env_type::BOOL},
-    {"GGML_OPENVINO_NATIVE_SOFTPLUS", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT", env_type::BOOL},
     {"GGML_OPENVINO_NPU_FAST_MASK", env_type::BOOL},
