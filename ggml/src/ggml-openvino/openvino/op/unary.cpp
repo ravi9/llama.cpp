@@ -22,7 +22,6 @@
 #include <openvino/op/round.hpp>
 #include <openvino/op/select.hpp>
 #include <openvino/op/sigmoid.hpp>
-#include <openvino/op/softplus.hpp>
 #include <openvino/op/subtract.hpp>
 
 namespace ov {
