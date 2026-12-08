@@ -130,6 +130,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_CACHE_DIR", env_type::STR},
     {"GGML_OPENVINO_COMPILE_MEM_SPILL", env_type::FLOAT},
     {"GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", env_type::STR},
+    {"GGML_OPENVINO_COMPILE_MEM_SPILL_MIN_MB", env_type::INT},
     {"GGML_OPENVINO_DEBUG_NODE", env_type::STR},
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR", env_type::STR},
     {"GGML_OPENVINO_NPU_COMPILE_CONFIG", env_type::STR},
@@ -263,6 +264,9 @@ std::string checked_env_value(const env_var & var, const char * value) {
     case env_type::INT:
         if (!parse_env_int(value, number)) {
             GGML_ABORT("ggml-openvino: %s=%s is not valid, use a whole number", var.name, value);
+        }
+        if (std::strcmp(var.name, "GGML_OPENVINO_COMPILE_MEM_SPILL_MIN_MB") == 0 && number < 0) {
+            GGML_ABORT("ggml-openvino: %s=%s is not valid, use a non-negative whole number", var.name, value);
         }
         if (std::strcmp(var.name, "GGML_OPENVINO_KV_SLICE") == 0 && number != 0 && number != 1 &&
             (number < 0 || number % 256 != 0)) {

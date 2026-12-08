@@ -162,7 +162,8 @@ These variables lower the RAM peak. They do not change the output. Commands: [Lo
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
 | `GGML_OPENVINO_COMPILE_MEM_SPILL` | all | Float | auto | Back the buffers in RAM (weights, KV cache, compute) with files. See the notes. |
-| `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` | all | String | `/var/tmp` | Directory for the `GGML_OPENVINO_COMPILE_MEM_SPILL` files. Use real storage, not tmpfs. |
+| `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` | all | String | `/var/tmp` (Linux), the temp folder (Windows) | Directory for the `GGML_OPENVINO_COMPILE_MEM_SPILL` files. Use real storage, not tmpfs. |
+| `GGML_OPENVINO_COMPILE_MEM_SPILL_MIN_MB` | all | Integer | `1024` | Windows: the smallest host allocation that `GGML_OPENVINO_COMPILE_MEM_SPILL` backs with a file. Selection is based on allocation size, not buffer contents. |
 | `GGML_OPENVINO_MEMORY_OPTIMIZE` | all | Boolean | unset | Set the defaults of the other memory variables (see the notes). An explicit value wins. |
 | `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | auto | Create fewer weight nodes during compilation. See the notes. |
 | `GGML_OPENVINO_RELEASE_WEIGHTS` | GPU | Boolean | `1` | Release the weight buffers in RAM after compilation. `0` keeps them. See the notes. |
@@ -187,7 +188,8 @@ Notes:
   - With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`: buffers of at least `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB`.
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
-- `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both on Windows and in cache-only mode.
+- `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both in cache-only mode.
+- Windows: only an explicit `GGML_OPENVINO_COMPILE_MEM_SPILL` value above `0` turns the spill on (never through `GGML_OPENVINO_MEMORY_OPTIMIZE`), and a fraction has no effect (there is no resident limit). Each eligible host allocation of at least `GGML_OPENVINO_COMPILE_MEM_SPILL_MIN_MB` is backed by a temporary file. Selection uses the allocation size, not its contents, so a large allocation may contain weights, KV cache or compute tensors. Smaller allocations stay in memory. The temporary file is deleted when the allocation is freed; the folder needs at least the total size of all spilled allocations. The data stays at the same address, so nothing is released or restored: the OS drops file-backed pages when it needs the RAM and reads them back if they are needed again. A temporary filename collision is retried without a warning. If the file cannot be created, its disk space reserved (for example, the disk is full), or mapped after the retries, the backend warns with the path and Windows error, then uses RAM for that allocation.
 - `GGML_OPENVINO_RELEASE_WEIGHTS`: the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file.
 - `GGML_OPENVINO_RELEASE_WEIGHTS` follows `GGML_OPENVINO_MEMORY_OPTIMIZE` when that is set. It is off with `-lm none` and in cache-only mode. Linux only.
 - `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` applies only with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`. Buffers of this size or larger then use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on.

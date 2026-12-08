@@ -80,6 +80,118 @@
 // - CPU repack buffer: tensor->extra stores tensor_traits with repacked data
 // =====================================================
 
+#ifdef _WIN32
+// Maps a new temporary file of |size| bytes in |dir| (the temp folder when null) and returns the view (null on failure,
+// with a warning). The file is deleted when its handle is closed. FILE_ATTRIBUTE_TEMPORARY asks the cache manager not
+// to write the dirty pages to disk before memory is needed, so the file costs no I/O while there is RAM.
+static std::string ov_win_error_message(DWORD error) {
+    return std::system_category().message(static_cast<int>(error));
+}
+
+static void * ov_win_spill_map(const char * dir, size_t size, HANDLE & file, HANDLE & mapping) {
+    static std::atomic<unsigned> counter{0};
+    std::wstring directory;
+    if (dir != nullptr) {
+        const int wide_len = MultiByteToWideChar(CP_UTF8, 0, dir, -1, nullptr, 0);
+        if (wide_len <= 0) {
+            const DWORD error = GetLastError();
+            GGML_LOG_WARN("%s: cannot convert spill directory %s to UTF-16 (error %lu: %s); using memory\n", __func__,
+                          dir, error, ov_win_error_message(error).c_str());
+            return nullptr;
+        }
+        directory.resize(wide_len);
+        const int converted = MultiByteToWideChar(CP_UTF8, 0, dir, -1, directory.data(), wide_len);
+        if (converted <= 0) {
+            const DWORD error = GetLastError();
+            GGML_LOG_WARN("%s: cannot convert spill directory %s to UTF-16 (error %lu: %s); using memory\n", __func__,
+                          dir, error, ov_win_error_message(error).c_str());
+            return nullptr;
+        }
+        directory.resize(converted - 1);
+    } else {
+        wchar_t temp[MAX_PATH + 1];
+        const DWORD n = GetTempPathW(MAX_PATH, temp);
+        if (n == 0) {
+            const DWORD error = GetLastError();
+            GGML_LOG_WARN("%s: cannot get the Windows temporary directory (error %lu: %s); using memory\n", __func__,
+                          error, ov_win_error_message(error).c_str());
+            return nullptr;
+        }
+        if (n > MAX_PATH) {
+            GGML_LOG_WARN("%s: the Windows temporary directory path needs %lu characters, but only %d are supported; "
+                          "using memory\n",
+                          __func__, n, MAX_PATH);
+            return nullptr;
+        }
+        directory.assign(temp, n);
+    }
+    if (!directory.empty() && directory.back() != L'\\' && directory.back() != L'/') {
+        directory += L'\\';
+    }
+
+    std::wstring path;
+    DWORD error = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        path = directory + L"ggml-ov-weights-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+               std::to_wstring(counter++) + L".tmp";
+        file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            error = ERROR_SUCCESS;
+            break;
+        }
+        error = GetLastError();
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        GGML_LOG_WARN("%s: cannot create a %zu MB spill file in %ls (error %lu: %s); using memory\n", __func__,
+                      size / 1024 / 1024, directory.c_str(), error, ov_win_error_message(error).c_str());
+        return nullptr;
+    }
+    if (size > static_cast<size_t>(LLONG_MAX)) {
+        GGML_LOG_WARN("%s: cannot reserve %zu MB spill file %ls: size exceeds the Windows file limit; using memory\n",
+                      __func__, size / 1024 / 1024, path.c_str());
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        return nullptr;
+    }
+    FILE_ALLOCATION_INFO allocation = {};
+    allocation.AllocationSize.QuadPart = static_cast<LONGLONG>(size);
+    if (!SetFileInformationByHandle(file, FileAllocationInfo, &allocation, sizeof(allocation))) {
+        error = GetLastError();
+        GGML_LOG_WARN("%s: cannot reserve %zu MB for spill file %ls (error %lu: %s); using memory\n", __func__,
+                      size / 1024 / 1024, path.c_str(), error, ov_win_error_message(error).c_str());
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        return nullptr;
+    }
+    mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE, (DWORD) ((uint64_t) size >> 32),
+                                 (DWORD) ((uint64_t) size & 0xffffffffu), nullptr);
+    if (mapping == nullptr) {
+        error = GetLastError();
+        GGML_LOG_WARN("%s: cannot create a mapping for %zu MB spill file %ls (error %lu: %s); using memory\n", __func__,
+                      size / 1024 / 1024, path.c_str(), error, ov_win_error_message(error).c_str());
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        return nullptr;
+    }
+    void * view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size);
+    if (view == nullptr) {
+        error = GetLastError();
+        GGML_LOG_WARN("%s: cannot map %zu MB spill file %ls (error %lu: %s); using memory\n", __func__,
+                      size / 1024 / 1024, path.c_str(), error, ov_win_error_message(error).c_str());
+        CloseHandle(mapping);
+        mapping = nullptr;
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        return nullptr;
+    }
+    return view;
+}
+#endif
+
 namespace {
 // Live ggml_openvino_spill_trim_scope objects, and when the last one ended
 std::atomic<int> spill_scopes{0};
@@ -290,6 +402,11 @@ struct ggml_backend_openvino_buffer_context {
     // OS mapping backing the buffer: anonymous memory, or the file-backed spill.
     void * spill_mapping = nullptr;
     size_t spill_size = 0;
+#ifdef _WIN32
+    // File-backed spill on Windows: the temporary file and its mapping (spill_mapping is the mapped view)
+    HANDLE spill_file = INVALID_HANDLE_VALUE;
+    HANDLE spill_file_mapping = nullptr;
+#endif
 
     // Set for a model buffer that directly wraps the loader's GGUF mmap.
     bool external_memory = false;
@@ -398,11 +515,25 @@ struct ggml_backend_openvino_buffer_context {
                     }
                 }
 #else
-                // only when set explicitly, not through GGML_OPENVINO_MEMORY_OPTIMIZE
+                // Only when set explicitly (not through GGML_OPENVINO_MEMORY_OPTIMIZE), for host allocations of at
+                // least GGML_OPENVINO_COMPILE_MEM_SPILL_MIN_MB. The threshold is based on buffer size, so a large
+                // buffer can contain weights, KV cache or compute tensors. A file-backed allocation keeps the address
+                // stable while the OS reclaims pages under memory pressure. A fraction is not used here: there is no
+                // resident limit on Windows, and any value above 0 turns the spill on.
                 const char * spill = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL");
-                if (spill != nullptr && std::strtod(spill, nullptr) > 0) {
-                    GGML_LOG_WARN("%s: GGML_OPENVINO_COMPILE_MEM_SPILL is not supported on Windows, ignoring\n",
-                                  __func__);
+                const size_t spill_min =
+                    (size_t) ggml_openvino_getenv_int("GGML_OPENVINO_COMPILE_MEM_SPILL_MIN_MB", 1024) * 1024 * 1024;
+                if (spill != nullptr && std::strtod(spill, nullptr) > 0 && !ggml_openvino_model_cache_only() &&
+                    size >= spill_min) {
+                    const char * spill_dir = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR");
+                    data = ov_win_spill_map(spill_dir, size, spill_file, spill_file_mapping);
+                    if (data != nullptr) {
+                        spill_mapping = data;
+                        spill_size = size;
+                        GGML_LOG_INFO("%s: buffer spilled to a temporary file (%zu MB, file-backed)\n", __func__,
+                                      size / 1024 / 1024);
+                        ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
+                    }
                 }
 #endif
             }
@@ -458,7 +589,15 @@ struct ggml_backend_openvino_buffer_context {
         spill_limiter.reset();  // its thread reads the mapping
         if (spill_mapping != nullptr) {
 #ifdef _WIN32
-            VirtualFree(spill_mapping, 0, MEM_RELEASE);
+            if (spill_file_mapping != nullptr) {
+                UnmapViewOfFile(spill_mapping);
+                CloseHandle(spill_file_mapping);
+                if (spill_file != INVALID_HANDLE_VALUE) {
+                    CloseHandle(spill_file);  // FILE_FLAG_DELETE_ON_CLOSE removes the file
+                }
+            } else {
+                VirtualFree(spill_mapping, 0, MEM_RELEASE);
+            }
 #else
             munmap(spill_mapping, spill_size);
 #endif
