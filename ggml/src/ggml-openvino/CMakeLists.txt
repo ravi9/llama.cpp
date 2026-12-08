@@ -30,8 +30,8 @@ endif()
 
 # The early weight release of GGML_OPENVINO_RELEASE_WEIGHTS derives from the declaration of ov::AlignedBuffer in
 # openvino/aligned_buffer.hpp. Build it only if a class derived from that declaration links against the OpenVINO found
-# here: a library with another layout (an OpenVINO 2026.5 pre-release, for example) lacks some of the symbols it names.
-# Without it, the weights are released after compilation.
+# here: a library with another layout (an OpenVINO 2026.5 pre-release, or a 2027.0 nightly older than the mirrored
+# layout, for example) lacks some of the symbols it names. Without it, the weights are released after compilation.
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(CheckCXXSourceCompiles)
     include(CMakePushCheckState)

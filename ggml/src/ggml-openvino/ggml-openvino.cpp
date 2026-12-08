@@ -823,7 +823,7 @@ namespace {
 class ggml_openvino_weight_source final : public ov::AlignedBuffer {
 public:
     ggml_openvino_weight_source(void * data, size_t size) {
-        m_aligned_buffer = static_cast<char *>(data);
+        m_aligned_buffer = static_cast<decltype(m_aligned_buffer)>(data);  // char * in 2026.5, std::byte * in 2027.0
         m_byte_size = size;
     }
 
@@ -841,7 +841,7 @@ public:
             static_cast<size_t>(static_cast<char *>(data) - static_cast<const char *>(source->get_ptr())),
             source)) {
         // set last: if the descriptor throws, ~AlignedBuffer must not free memory it does not own
-        m_aligned_buffer = static_cast<char *>(data);
+        m_aligned_buffer = static_cast<decltype(m_aligned_buffer)>(data);  // char * in 2026.5, std::byte * in 2027.0
         m_byte_size = size;
     }
 
@@ -849,14 +849,35 @@ public:
 
     std::shared_ptr<ov::IBufferDescriptor> get_descriptor() const override { return descriptor_; }
 
-    void hint_evict() noexcept override {
+#if OPENVINO_VERSION_MAJOR >= 2027
+    // The GPU plugin evicts the whole constant. Parts come from OpenVINO's views of it, which 2026.5 does not pass on.
+    void hint_evict(size_t offset, size_t size) noexcept override {
+        if (offset == 0 && size >= m_byte_size) {
+            evict();
+        }
+    }
+
+    // The GPU plugin calls this before it reads the constant (OpenVINO reads through data(), which has no hint).
+    ov::util::PrefetchToken hint_prefetch(size_t, size_t) noexcept override {
+        restore_if_evicted();
+        return {};
+    }
+#else
+    void hint_evict() noexcept override { evict(); }
+
+    // get_ptr() calls this before OpenVINO reads the data.
+    void hint_prefetch() const override { restore_if_evicted(); }
+#endif
+
+private:
+    void evict() noexcept {
         ggml_openvino_evict_weight_range(source_->get_ptr(), reinterpret_cast<char *>(m_aligned_buffer), m_byte_size,
                                          evicted_gen_);
     }
 
-    // get_ptr() calls this before OpenVINO reads the data. Pages dropped since the last restore read back as zeros
-    // (anonymous memory), so write the released buffers again first.
-    void hint_prefetch() const override {
+    // Pages dropped since the last restore read back as zeros (anonymous memory), so write the released buffers again
+    // before OpenVINO reads them.
+    void restore_if_evicted() const {
         if (evicted_gen_.load() == ov_weight_registry().generation.load()) {
             GGML_LOG_INFO("%s: a weight is read after its evict hint, writing the host weights again\n", __func__);
             if (!ggml_openvino_restore_weight_buffers()) {
@@ -865,7 +886,6 @@ public:
         }
     }
 
-private:
     std::shared_ptr<ov::AlignedBuffer> source_;
     std::shared_ptr<ov::IBufferDescriptor> descriptor_;
     std::atomic<uint64_t> evicted_gen_{0};  // the generation of the last drop, 0 for none
