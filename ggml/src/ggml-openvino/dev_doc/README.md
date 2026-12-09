@@ -73,7 +73,7 @@ The table names the files for common changes. Paths are relative to `ggml/src/gg
 
 | Change | Where |
 |---|---|
-| Add a GGML op | `openvino/op/<op>.cpp`, `openvino/op_table.h`, `openvino/op_table.cpp`; case checks in `ggml-openvino.cpp` |
+| Add a GGML op | `frontend-ggml/op/<op>.cpp`, `frontend-ggml/op_table.h`, `frontend-ggml/op_table.cpp`; case checks in `frontend-ggml/supports-op.cpp` |
 | Work around a plugin defect on one device | `openvino/pass_registry/<device>.cpp` |
 | Change NPU compile properties | `device/npu_config.cpp` |
 | Change a weight layout | `ggml_openvino_get_requant_type()` in `ggml-openvino-extra.cpp`, `ggml-quants.cpp`, `device/npu_quant_policy.cpp` |
@@ -83,11 +83,11 @@ The table names the files for common changes. Paths are relative to `ggml/src/gg
 
 ```cpp
 // Add a GGML op
-// openvino/op/my_op.cpp: the translator, in namespace ov::frontend::ggml::op
+// frontend-ggml/op/my_op.cpp: the translator, in namespace ov::frontend::ggml::op
 OutputVector translate_my_op(const NodeContext & context) { /* build OpenVINO nodes */ }
-// openvino/op_table.h
+// frontend-ggml/op_table.h
 GGML_OP_CONVERTER(translate_my_op);
-// openvino/op_table.cpp, get_supported_ops()
+// frontend-ggml/op_table.cpp, get_supported_ops()
 {"GGML_OP_MY_OP", op::translate_my_op},
 
 // Add an environment variable: ggml-openvino-extra.cpp, env_vars[]. Types: STR, ENUM, INT, FLOAT, BOOL.
@@ -96,7 +96,7 @@ GGML_OP_CONVERTER(translate_my_op);
 
 Notes:
 
-- `ggml_backend_openvino_device_supports_op_impl()` accepts every op that `get_supported_ops()` maps. Add a check there for the cases that the translator does not handle. The check returns a reason, which `GGML_OPENVINO_LOG_UNSUPPORTED_OPS=1` logs. `GGML_OPENVINO_LOG_SUPPORTS_OP` counts the accepted and rejected ops.
+- `ov_frontend_supports_op()` (`frontend-ggml/supports-op.cpp`) accepts every op that `get_supported_ops()` maps. Add a check there for the cases that the translator does not handle. Device, numerics and graph-pattern rules that apply to both frontends are in `supports-op.cpp`. The check returns a reason, which `GGML_OPENVINO_LOG_UNSUPPORTED_OPS=1` logs. `GGML_OPENVINO_LOG_SUPPORTS_OP` counts the accepted and rejected ops.
 - A device workaround names the plugin defect that it covers. Keep its opt-out variable next to its registration in `pass_registry/<device>.cpp`. `openvino/pass_registry/pipeline.h` states this rule and the pass order.
 - NPU compile properties are not passes. `device/npu_config.cpp` builds them.
 - The backend checks the value of each variable in `env_vars[]` at start. Another `GGML_OPENVINO_*` name gives a warning. Document a user variable in [OPENVINO.md](../../../../docs/backend/OPENVINO.md#configuration) and a developer variable in [OpenVINO-ENV-VARS.md](OpenVINO-ENV-VARS.md).

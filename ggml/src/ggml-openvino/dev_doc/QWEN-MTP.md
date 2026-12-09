@@ -72,7 +72,7 @@ The backend emits the replay graph only on GPU, for a dynamic, stateless graph t
 
 Standard-op graph and `Assign` sinks:
 
-- `RecurrentReplayFusion` (`openvino/recurrent_replay_fusion.cpp`) recognizes the GGML replay groups and translates them with standard OpenVINO ops.
+- `RecurrentReplayFusion` (`frontend-ggml/recurrent_replay_fusion.cpp`) recognizes the GGML replay groups and translates them with standard OpenVINO ops.
 - The computation feeds later layers, and the updated banks feed standard `Assign` sinks.
 - Fusion requires each bank to be a direct FP32 `Parameter` of shape `[1, 1, slots, features]`, backed by caller-owned writable GPU USM.
 - The backend opts each bank into in-place fusion by giving its sink the variable ID `__ggml_replay_cache_<Parameter friendly name>`.
