@@ -1,11 +1,11 @@
-#include "gated_delta_net.hpp"
+#include "ggml-openvino/openvino/op/gated_delta_net.hpp"
 
 #include "../node_context.h"
-#include "recurrent_replay_graph.hpp"
+#include "ggml-openvino/openvino/op/recurrent_replay_graph.hpp"
 #include "../op_table.h"
 #include "../utils.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
-#include "paged_gated_delta_net.hpp"
+#include "ggml-openvino/openvino/op/paged_gated_delta_net.hpp"
 
 #include <cmath>
 #include <cstdint>

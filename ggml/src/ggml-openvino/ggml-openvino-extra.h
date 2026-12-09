@@ -147,6 +147,11 @@ bool ggml_openvino_is_static();
 bool ggml_openvino_kv_slice_enabled();
 // Static KV window base of GGML_OPENVINO_KV_SLICE, 0 = off.
 int ggml_openvino_kv_slice_base();
+// The same for static (NPU) graphs, whose prefill graph bakes the sliced length in. Only with a frontend that accepts
+// KV windows (ov_frontend_kv_windows).
+bool ggml_openvino_static_kv_slice_enabled();
+// GGML_OPENVINO_STATEFUL_EXECUTION: the KV cache is kept as OpenVINO state inside the model
+bool ggml_openvino_stateful_enabled();
 
 // On by default: back NPU buffers with Level Zero host memory; GGML_OPENVINO_NPU_L0_HOST_TENSORS=0 turns it off.
 bool ggml_openvino_npu_l0_host_tensors_enabled();
@@ -263,7 +268,7 @@ bool ggml_openvino_npu_is_4000();
 bool ggml_openvino_gdn_decompose_enabled();
 
 // On GPU, a plain GATED_DELTA_NET on recurrent cache cells runs as a PagedGatedDeltaNet that updates the cache in place
-// (openvino/paged_gdn_fusion.cpp). Default: on when the GPU plugin supports the op. GGML_OPENVINO_DISABLE_PAGED_GDN=1
+// (frontend-ggml/paged_gdn_fusion.cpp). Default: on when the GPU plugin supports the op. GGML_OPENVINO_DISABLE_PAGED_GDN=1
 // turns it off.
 bool ggml_openvino_paged_gdn_enabled();
 

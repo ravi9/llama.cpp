@@ -62,7 +62,7 @@ OutputVector translate_view(const NodeContext & context) {
     if (context.get_op_case() == 1) {
         // Static-mode identity pass-through for VIEWs over a GATED_DELTA_NET combined output or
         // the conv_input CONCAT; the consuming op (CPY/RMS_NORM) does its own runtime-correct
-        // slicing on the full tensor (see ggml-decoder.cpp compute_op_case, GGML_OP_VIEW).
+        // slicing on the full tensor (see legacy-decoder.cpp compute_op_case, GGML_OP_VIEW).
         return {context.get_input(0)};
     }
 

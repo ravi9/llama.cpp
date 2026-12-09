@@ -3,19 +3,44 @@
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml.h"
-#include "openvino/decoder.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
+#include <openvino/core/node.hpp>
 #include <openvino/core/partial_shape.hpp>
+#include <openvino/core/shape.hpp>
+#include <openvino/core/type/element_type.hpp>
 #include <openvino/runtime/tensor.hpp>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+// A Parameter of the converted model that is bound to a ggml tensor.
+struct ModelInputInfo {
+    ov::element::Type type;
+    ov::PartialShape shape;
+};
+
+// A Parameter of the converted model that the backend fills per inference (no ggml tensor behind it).
+struct ModelExtraInputInfo {
+    ov::element::Type type;
+    ov::Shape shape;
+    int64_t value;
+    // false: the value may be folded into the model as a constant (static models)
+    bool is_parameter;
+    // when set, the value is read from dimension shape_axis of this model input instead of a Parameter
+    std::string shape_source;
+    int64_t shape_axis = -1;
+    // Optional model shape for runtime controls whose allocation changes per compute.
+    ov::PartialShape parameter_shape = ov::PartialShape::dynamic();
+};
 
 struct ModelParams {
     int ctx = -1;
@@ -164,9 +189,6 @@ struct ComputeParams {
 // defined below; declared here because GgmlOvDecoder uses it inline
 std::optional<int> extract_layer_from_name(const std::string & name);
 
-// detects the MoE expert-plane-sum ADD chain (see definition); used by supports_op too
-bool is_moe_expert_sum_add(const ggml_tensor * node);
-
 // The tensors of one MoE block (build_moe_ffn: softmax router, top-k, SwiGLU experts, weighted expert sum), found from the
 // outermost ADD of the expert sum. Used to translate the block as a whole (see translate_moe_tiled).
 struct moe_block {
@@ -180,14 +202,20 @@ struct moe_block {
 };
 bool match_moe_block(const ggml_tensor * sum_add, moe_block & block);
 
-class GgmlOvDecoder : public ov::frontend::ggml::GgmlDecoder {
+// Frontend-independent analysis of a ggml graph for OpenVINO: graph inputs and outputs, model and compute
+// parameters, KV and recurrent cache detection, dynamic dimensions, weight nodes. It implements no OpenVINO frontend
+// interface; one adapter per frontend derives from it (frontend-ggml/ for the in-tree translator, frontend-gguf/ for
+// the OpenVINO GGUF frontend) and answers that frontend's decoder interface from this analysis. Decoders are created
+// with ov_frontend_make_decoder() (frontend.h), which also runs initialize().
+class GgmlOvDecoder {
 public:
     static bool is_dynamic_vision_graph(const ggml_cgraph * cgraph);
     // OV order: -2 reads the runtime target; -1 infers one extent; nonnegative values are invariant.
     static std::vector<int64_t> vision_reshape_pattern(const ggml_tensor * node);
-    std::vector<int64_t> get_vision_reshape_pattern(int node_idx) const override {
-        return vision_reshape_pattern(m_node_info_list[node_idx].node);
-    }
+    // Antialiased bilinear resampling weights of one axis: [output_size, input_size], or transposed.
+    static std::vector<float> bilinear_antialias_projection(size_t input_size, size_t output_size, bool transpose);
+    virtual ~GgmlOvDecoder() = default;
+
     static std::string get_tensor_name(const ggml_cgraph * cgraph, const ggml_tensor * tensor);
     struct NodeInfo {
         ggml_tensor * node;
@@ -200,119 +228,11 @@ public:
         void * data_addr;
     };
 
+    // Runs the graph analysis. Kept out of the constructors so that the frontend hooks below dispatch to the
+    // adapter; ov_frontend_make_decoder() calls it.
+    void initialize();
+
     const ggml_cgraph * get_cgraph() const { return m_cgraph; }
-
-    // Graph decoder
-    GgmlOvDecoder(ggml_cgraph * cgraph,
-                  ModelParams & model_params,
-                  ComputeParams & compute_params,
-                  std::map<std::string, std::shared_ptr<ov::Node>> & model_weights,
-                  bool is_static,
-                  bool is_stateful = false,
-                  bool model_is_splitted = false,
-                  bool is_prefill = false,
-                  int prefill_chunk_size = 256);
-
-    // Naive graph decoder
-    GgmlOvDecoder(ggml_cgraph * cgraph, std::map<std::string, std::shared_ptr<ov::Node>> & model_weights);
-
-    virtual ov::Any get_attribute(const std::string & name) const override {
-        return nullptr;
-        GGML_UNUSED(name);
-    }
-
-    virtual ov::PartialShape get_input_shape(int node_idx, const std::string & name) const override;
-
-    virtual std::vector<size_t> get_input_stride(int node_idx, const std::string & name) const override;
-
-    virtual size_t get_view_input_size(int node_idx, const std::string & name) const override;
-
-    virtual size_t get_view_input_offset(int node_idx, const std::string & name, size_t view_index) const override;
-
-    virtual size_t get_view_input_src_offset(int node_idx, const std::string & name, size_t view_index) const override;
-
-    virtual std::vector<size_t> get_view_input_stride(int node_idx,
-                                                      const std::string & name,
-                                                      size_t view_index) const override;
-
-    virtual std::vector<size_t> get_view_input_src_stride(int node_idx,
-                                                          const std::string & name,
-                                                          size_t view_index) const override;
-
-    virtual ov::Shape get_view_input_ggml_shape(int node_idx,
-                                                const std::string & name,
-                                                size_t view_index) const override;
-
-    virtual ov::Shape get_view_input_src_ggml_shape(int node_idx,
-                                                    const std::string & name,
-                                                    size_t view_index) const override;
-
-    virtual ov::PartialShape get_view_input_ov_shape(int node_idx,
-                                                     const std::string & name,
-                                                     size_t view_index) const override;
-
-    virtual ov::PartialShape get_view_input_src_ov_shape(int node_idx,
-                                                         const std::string & name,
-                                                         size_t view_index) const override;
-
-    virtual std::string get_view_input_name(int node_idx, const std::string & name, size_t view_index) const override;
-
-    virtual std::string get_view_input_src_name(int node_idx,
-                                                const std::string & name,
-                                                size_t view_index) const override;
-
-    virtual ov::element::Type get_input_type(int node_idx, const std::string & name) const override;
-
-    virtual size_t get_input_size() const override;
-
-    virtual size_t get_input_size(int node_idx) const override;
-
-    virtual void get_input_node(size_t input_port_idx,
-                                std::string & producer_name,
-                                std::string & producer_output_port_name,
-                                size_t & producer_output_port_index) const override {
-        GGML_UNUSED(input_port_idx);
-        GGML_UNUSED(producer_name);
-        GGML_UNUSED(producer_output_port_name);
-        GGML_UNUSED(producer_output_port_index);
-    }
-
-    virtual std::vector<std::string> get_input_names(int node_idx) const override;
-
-    virtual ov::PartialShape get_output_shape(int node_idx) const override;
-
-    virtual ov::element::Type get_output_type(int node_idx) const override;
-
-    virtual std::vector<size_t> get_output_stride(int node_idx) const override;
-
-    virtual int32_t * get_input_op_params(int node_idx, const std::string & name) const override;
-
-    virtual int32_t * get_output_op_params(int node_idx) const override;
-
-    virtual size_t get_output_op_offset(int node_idx) const override;
-
-    virtual std::vector<std::string> get_output_names(int node_idx) const override;
-
-    virtual std::string get_inplace_op_src(int node_idx) const override;
-
-    virtual bool is_view_like_alias_of(int node_idx, const std::string & view_src_name) const override;
-
-    virtual const std::string & get_op_type() const override;
-
-    virtual const std::string & get_op_type(int node_idx) const override;
-
-    virtual const std::string & get_op_name() const override;
-
-    virtual const std::string & get_op_name(int node_idx) const override;
-
-    virtual int32_t get_op_dynamic_dim(int node_idx) const override;
-
-    virtual int32_t get_view_input_dynamic_dim(int node_idx,
-                                               const std::string & name,
-                                               size_t view_index) const override;
-
-    virtual void visit_subgraph(
-        std::function<void(std::shared_ptr<GgmlDecoder>, int node_idx)> node_visitor) const override;
 
     ggml_tensor * get_input_ggml_tensor(const std::string & name) const {
         auto it = m_inputs.find(name);
@@ -322,23 +242,20 @@ public:
         return it->second;
     }
 
-    virtual int get_op_case(int node_idx) const override { return m_node_info_list[node_idx].node_op_case; }
+    // Model inputs bound to ggml tensors, by OV name.
+    const std::map<std::string, ModelInputInfo> & get_model_input_infos() const { return m_model_inputs; }
 
-    virtual const std::map<std::string, ov::frontend::ggml::ModelInputInfo> & get_model_inputs() const override {
-        return m_model_inputs;
-    }
-
-    virtual const std::map<std::string, ov::frontend::ggml::ModelExtraInputInfo> & get_model_extra_inputs() const override {
+    // Model inputs the backend fills per inference (see add_extra_inputs), by OV name.
+    const std::map<std::string, ModelExtraInputInfo> & get_model_extra_input_infos() const {
         return m_model_extra_inputs;
     }
 
-    virtual const std::map<std::string, std::shared_ptr<ov::Node>> & get_model_weights() const override {
-        return m_model_weights;
-    }
+    const std::map<std::string, std::shared_ptr<ov::Node>> & get_model_weight_nodes() const { return m_model_weights; }
 
-    virtual std::set<std::string> get_model_output_names() const override { return m_model_output_names; }
+    const std::set<std::string> & get_model_output_name_set() const { return m_model_output_names; }
 
-    virtual std::set<std::string> get_cache_output_names() const override {
+    // The outputs that write a KV or recurrent cache.
+    std::set<std::string> get_cache_output_names() const {
         std::set<std::string> names;
         for (const auto & name : m_model_output_names) {
             const ggml_tensor * tensor = m_model_outputs.at(name);
@@ -349,7 +266,8 @@ public:
         return names;
     }
 
-    virtual bool is_kv_only_outputs() const override { return m_kv_only_outputs; }
+    // KV-only prefill (GGML_OPENVINO_KV_ONLY_PREFILL): the model keeps only the cache outputs.
+    bool is_kv_only_outputs() const { return m_kv_only_outputs; }
 
     // Convert the model with only the cache writes as outputs (GGML_OPENVINO_KV_ONLY_PREFILL); the conversion pipeline
     // then drops everything that only feeds the other outputs, see pass::KeepCacheResults.
@@ -366,11 +284,11 @@ public:
 
     const std::map<std::string, ggml_tensor *> & get_model_outputs() const { return m_model_outputs; }
 
-    int get_ctx_size() const override { return m_model_params.ctx; }
+    int get_ctx_size() const { return m_model_params.ctx; }
 
-    virtual int get_ctx_per_seq() const { return m_model_params.ctx_per_seq; }
+    int get_ctx_per_seq() const { return m_model_params.ctx_per_seq; }
 
-    virtual int is_swa_layer(int layer) const override {
+    int is_swa_layer(int layer) const {
         return std::find(m_model_params.swa_layers.begin(), m_model_params.swa_layers.end(), layer) !=
                m_model_params.swa_layers.end();
     }
@@ -392,21 +310,21 @@ public:
 
     int get_input_len() const { return m_compute_params.input_len; }
 
-    virtual int32_t * get_rope_params() const override { return const_cast<int32_t *>(m_model_params.rope_params); }
+    int32_t * get_rope_params() const { return const_cast<int32_t *>(m_model_params.rope_params); }
 
-    virtual int get_ssm_state_size() const override { return m_model_params.state_size; }
+    int get_ssm_state_size() const { return m_model_params.state_size; }
 
-    virtual std::map<std::string, std::string> get_kv_param_res_names() const override;
+    std::map<std::string, std::string> get_kv_param_res_names() const;
 
-    virtual bool is_static() const override { return m_is_static; }
+    bool is_static() const { return m_is_static; }
 
-    virtual bool is_stateful() const override { return m_is_stateful; }
+    bool is_stateful() const { return m_is_stateful; }
 
-    virtual bool is_prefill() const override { return m_is_prefill; }
+    bool is_prefill() const { return m_is_prefill; }
 
-    virtual int get_static_n_tokens() const override { return m_is_prefill ? m_prefill_chunk_size : 1; }
+    int get_static_n_tokens() const { return m_is_prefill ? m_prefill_chunk_size : 1; }
 
-    virtual bool is_splited_model() const override { return m_model_is_splitted; }
+    bool is_splited_model() const { return m_model_is_splitted; }
 
     // The graph has a MoE block that translate_moe_tiled translates (found in set_input_output)
     bool has_moe_block() const { return m_has_moe_block; }
@@ -488,9 +406,8 @@ public:
         return v;
     }
 
-    std::string get_hfa_history_input_name() const;
-
-    void clear_model_weights() { m_model_weights.clear(); }
+    // Drops the decoder's references to the (large) weight subgraphs after conversion.
+    virtual void clear_model_weights() { m_model_weights.clear(); }
 
     // The execution path supplies the structural vision classification once per compute.
     static std::pair<ModelParams, ComputeParams> compute_llm_params(ggml_cgraph * cgraph,
@@ -525,7 +442,42 @@ public:
     static std::vector<size_t> get_stride(const ggml_tensor * tensor);
     static ov::element::Type get_ov_type(const ggml_tensor * tensor);
     static std::string compute_op_type(const ggml_tensor * node);
-    void add_extra_inputs();
+
+    // SET_ROWS, CPY, and SCALE / FILL on a view: ops that write their result into another tensor's storage
+    static bool is_inplace_op(const ggml_tensor * node);
+    static bool is_same_shape(const ggml_tensor * a, const ggml_tensor * b);
+    static bool is_conv_states_all_tensor(const ggml_tensor * tensor);
+
+    // ggml dimension of node `node_idx` that varies with the token count, -1 if none
+    int32_t get_op_dynamic_dim(int node_idx) const;
+
+    // ---- frontend hooks ---------------------------------------------------------------------------------------------
+
+    // Recomputes the model inputs the backend fills per inference (m_model_extra_inputs) from the current compute
+    // parameters. Called by initialize() and again after set_compute_params() when a converted model is reused.
+    virtual void add_extra_inputs() = 0;
+
+    // False if a model converted by this decoder cannot run a graph with `compute_params`, although the graph has
+    // the same topology and model parameters.
+    virtual bool can_reuse_for(const ComputeParams & compute_params) const {
+        GGML_UNUSED(compute_params);
+        return true;
+    }
+
+    // True if the VIEW `tensor` is bound as a model input of its own, with its own data and extent, instead of
+    // through the tensor it views.
+    virtual bool is_external_view_input(const ggml_tensor * tensor) const {
+        GGML_UNUSED(tensor);
+        return false;
+    }
+
+    // Name of the NPU HFA prefill history-size input, empty if the frontend does not create one.
+    virtual std::string get_hfa_history_input_name() const { return {}; }
+
+    // Host-side work on the graph's tensors before the converted model runs it (inputs are bound after this).
+    virtual void before_infer(ggml_cgraph * cgraph) const { GGML_UNUSED(cgraph); }
+
+    // -----------------------------------------------------------------------------------------------------------------
 
     void update_io(ggml_cgraph * cgraph);
     bool is_bound_to(const ggml_cgraph * cgraph) const;
@@ -700,7 +652,6 @@ public:
                node->src[0]->op == GGML_OP_RESHAPE && is_sampling_view(node->src[0]->src[0]);
     }
 
-    bool is_direct_gdn_view(const ggml_tensor * node) const;
 
     static bool is_kvcache(const ggml_tensor * tensor, const ggml_tensor * op) {
         if (tensor == nullptr || is_recurrent_cache(tensor)) {
@@ -814,35 +765,72 @@ public:
                op->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY;
     }
 
-    std::string get_position_input_ov_name(const ggml_tensor * tensor) const;
+protected:
+    // Graph decoder
+    GgmlOvDecoder(ggml_cgraph * cgraph,
+                  const ModelParams & model_params,
+                  const ComputeParams & compute_params,
+                  const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights,
+                  bool is_static,
+                  bool is_stateful = false,
+                  bool model_is_splitted = false,
+                  bool is_prefill = false,
+                  int prefill_chunk_size = 256);
 
-private:
-    void set_input_output();
-    int compute_op_case(const ggml_tensor * node) const;
-    bool is_gdn_out_prescaled(const ggml_tensor * gdn) const;
-    bool node_is_used_as_src(const int node_idx);
-    void compute_model_inputs();
-    void compute_model_outputs();
+    // Naive graph decoder (single-op graphs, e.g. test-backend-ops)
+    GgmlOvDecoder(ggml_cgraph * cgraph, const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights);
+
+    GgmlOvDecoder(const GgmlOvDecoder &) = default;
+    // assigning through a base reference would slice the adapter
+    GgmlOvDecoder & operator=(const GgmlOvDecoder &) = delete;
+
+    // ---- frontend hooks, called by initialize() and update_io() ------------------------------------------------------
+
+    // OV name of a tensor of the graph; node, input and output names all come from here.
+    virtual std::string tensor_ov_name(const ggml_tensor * tensor) const { return get_tensor_name(m_cgraph, tensor); }
+
+    // The tensor the frontend reads input `src_idx` of `node` from (NodeInfo::node_inputs), nullptr to leave the
+    // input out. The graph analysis itself (model inputs, outputs, dynamic dims) follows the ggml sources.
+    virtual ggml_tensor * node_input(ggml_tensor * node, int src_idx) const { return node->src[src_idx]; }
+
+    // Frontend-specific translation variant of a node, stored in NodeInfo::node_op_case.
+    virtual int compute_op_case(const ggml_tensor * node) const = 0;
+
+    // Op type the frontend dispatches the node on, stored in NodeInfo::node_op_type.
+    virtual std::string node_op_type(const ggml_tensor * node) const { return compute_op_type(node); }
+
+    // Infer and propagate the dynamic (token-count) dimension of every tensor of the graph into m_node_dynamic_dims.
+    // A frontend whose translators publish other output layouts may track the dimension differently.
+    virtual void compute_node_dynamic_dims();
+
+    // Called once the model inputs are known, before the outputs and the op cases are computed.
+    virtual void on_model_inputs_computed() {}
+
+    // True if a graph input of a dynamic graph takes the dynamic dimension that compute_node_dynamic_dims() tracks
+    // for it. False leaves the inputs that get_graph_input_shape() does not shape explicitly static; the inputs of a
+    // split graph, fed by other backends, follow the tracked dimension either way.
+    virtual bool input_follows_dynamic_dims() const { return true; }
+
+    // -----------------------------------------------------------------------------------------------------------------
+
+    // OV name of the graph input `tensor` read by `op`.
+    std::string graph_input_ov_name(const ggml_tensor * tensor, const ggml_tensor * op) const;
+
+    // OV name of the position input `tensor`: "inp_pos", or its own name when it is not the RoPE position input
+    std::string get_position_input_ov_name(const ggml_tensor * tensor) const;
 
     // True if tensor is the inp->s_copy index leaf gathered by a recurrent state cache GET_ROWS
     // (possibly through a VIEW), so it gets a dynamic [1,1,1,-1] graph-input shape.
     bool is_s_copy_leaf(const ggml_tensor * tensor) const;
 
-    // Infer and propagate dynamic-dimension indices for all tensors in the GGML graph.
-    void compute_node_dynamic_dims();
-
-    void validate_cgraph() const;
-
     ggml_cgraph * m_cgraph = nullptr;
     std::map<std::string, ggml_tensor *> m_inputs;
 
-    std::map<std::string, ov::frontend::ggml::ModelInputInfo> m_model_inputs;
-    std::map<std::string, ov::frontend::ggml::ModelExtraInputInfo> m_model_extra_inputs;
+    std::map<std::string, ModelInputInfo> m_model_inputs;
+    std::map<std::string, ModelExtraInputInfo> m_model_extra_inputs;
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_weights;
     std::map<std::string, ggml_tensor *> m_model_outputs;
     std::set<std::string> m_model_output_names;
-    // The output set the compiled model was built from, for has_same_graph_io().
-    std::set<std::string> m_built_output_names;
     // The model was converted from a one-token graph of a model with one KV head, for can_run_tokens().
     bool m_token_dim_ambiguous = false;
     bool m_kv_only_outputs = false;
@@ -855,6 +843,23 @@ private:
     // count (the output rows) differs from the one its static shape was derived with.
     std::set<const ggml_tensor *> m_moe_tiled_replaced;
     bool m_has_moe_block = false;
+
+    ModelParams m_model_params;
+    ComputeParams m_compute_params;
+
+private:
+    // set_input_output .. op cases, shared by initialize() and update_io()
+    void analyze();
+    void set_input_output();
+    bool node_is_used_as_src(const int node_idx);
+    void compute_model_inputs();
+    void compute_model_outputs();
+
+    void validate_cgraph() const;
+
+    // The output set the compiled model was built from, for has_same_graph_io().
+    std::set<std::string> m_built_output_names;
+    bool m_initialized = false;
 
     struct kv_tensor_entry {
         const void * data = nullptr;
@@ -870,9 +875,9 @@ private:
     mutable std::vector<ov_port_binding> m_input_bindings;
     mutable std::vector<ov_port_binding> m_output_bindings;
     mutable const void * m_bindings_request = nullptr;
-
-    ModelParams m_model_params;
-    ComputeParams m_compute_params;
 };
 
 void print_tensor_address_map(const ggml_cgraph * cgraph);
+
+// detects the MoE expert-plane-sum ADD chain (see definition); used by the translator and by supports_op
+bool is_moe_expert_sum_add(const ggml_tensor * node);
