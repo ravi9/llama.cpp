@@ -18,7 +18,8 @@
 // (get_attribute) instead of raw ggml op_params. Values that move with the batch while a converted model is reused
 // (KV live length, first active stream, recurrent writeback offsets, ...) are model Parameters the backend fills per
 // inference, through the extra inputs of GgmlOvDecoder.
-class GgmlOvGgufDecoder : public GgmlOvDecoder, public ov::frontend::gguf::GgufDecoder {
+class GgmlOvGgufDecoder : public GgmlOvDecoder,
+                          public ov::frontend::gguf::GgufDecoder {
 public:
     // Graph decoder
     GgmlOvGgufDecoder(ggml_cgraph * cgraph,
@@ -68,7 +69,8 @@ public:
 
     // ---- ov::frontend::gguf::GgufDecoder, model scope -------------------------------------------------------------
 
-    void visit_subgraph(std::function<void(std::shared_ptr<ov::frontend::gguf::GgufDecoder>)> node_visitor) const override;
+    void visit_subgraph(
+        std::function<void(std::shared_ptr<ov::frontend::gguf::GgufDecoder>)> node_visitor) const override;
 
     // Parameters for the graph inputs and the runtime inputs, plus the backend's pre-built weight subgraphs.
     const std::map<std::string, std::shared_ptr<ov::Node>> & get_model_inputs() const override {

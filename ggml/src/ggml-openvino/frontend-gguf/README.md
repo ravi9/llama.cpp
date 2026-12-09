@@ -22,8 +22,9 @@ cmake -B build/ReleaseOV -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_OPENVINO=ON 
 cmake --build build/ReleaseOV --parallel
 ```
 
-This requires an OpenVINO build that exports the `openvino::frontend::gguf` CMake target; configuration fails with an
-explicit error if it is missing.
+This requires an OpenVINO build that exports the `openvino::frontend::gguf` CMake target and has the GGUF frontend
+changes of https://github.com/openvinotoolkit/openvino/pull/38769 (`openvino/frontend/gguf/push_scale_before_matmul.hpp`).
+OpenVINO 2026.5 exports the target without that header. Configuration fails with an explicit error if either is missing.
 
 ## Differences from the in-tree translator
 

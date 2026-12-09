@@ -13,7 +13,8 @@
 // GgmlOvDecoder as seen by the in-tree translator (ov::frontend::ggml): index-based node accessors, raw ggml
 // op_params and the translator's op_case variants. The translator reads the whole graph through one decoder and
 // addresses nodes by index.
-class GgmlOvLegacyDecoder : public GgmlOvDecoder, public ov::frontend::ggml::GgmlDecoder {
+class GgmlOvLegacyDecoder : public GgmlOvDecoder,
+                            public ov::frontend::ggml::GgmlDecoder {
 public:
     // Graph decoder
     GgmlOvLegacyDecoder(ggml_cgraph * cgraph,

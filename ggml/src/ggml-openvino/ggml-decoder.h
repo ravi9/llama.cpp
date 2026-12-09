@@ -16,8 +16,8 @@
 #include <openvino/core/type/element_type.hpp>
 #include <openvino/runtime/tensor.hpp>
 #include <optional>
-#include <stdexcept>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>

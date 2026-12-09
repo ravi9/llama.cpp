@@ -18,6 +18,17 @@ if (GGML_OPENVINO_GGUF_FRONTEND)
                             "Use an OpenVINO build that includes the GGUF frontend, or configure with "
                             "-DGGML_OPENVINO_GGUF_FRONTEND=OFF to use the in-tree translator.")
     endif()
+    # frontend-gguf/ov-frontend.cpp includes GGUF frontend headers that are newer than the target itself
+    # (https://github.com/openvinotoolkit/openvino/pull/38769): OpenVINO 2026.5 exports the target without them.
+    get_target_property(GGML_OPENVINO_RUNTIME_INCLUDE_DIRS openvino::runtime INTERFACE_INCLUDE_DIRECTORIES)
+    find_path(GGML_OPENVINO_GGUF_FRONTEND_INCLUDE_DIR openvino/frontend/gguf/push_scale_before_matmul.hpp
+              PATHS ${GGML_OPENVINO_RUNTIME_INCLUDE_DIRS} NO_DEFAULT_PATH)
+    if (NOT GGML_OPENVINO_GGUF_FRONTEND_INCLUDE_DIR)
+        message(FATAL_ERROR "GGML_OPENVINO_GGUF_FRONTEND=ON requires openvino/frontend/gguf/push_scale_before_matmul.hpp, "
+                            "which this OpenVINO (${OpenVINO_DIR}) does not provide. Use an OpenVINO build with "
+                            "https://github.com/openvinotoolkit/openvino/pull/38769, or configure with "
+                            "-DGGML_OPENVINO_GGUF_FRONTEND=OFF to use the in-tree translator.")
+    endif()
     set(GGML_OPENVINO_FRONTEND_DIR frontend-gguf)
 else()
     set(GGML_OPENVINO_FRONTEND_DIR frontend-ggml)

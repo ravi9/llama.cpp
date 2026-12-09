@@ -60,7 +60,8 @@ std::vector<int64_t> permute_order_from_params(const int32_t * params) {
     if (params != nullptr) {
         for (size_t input_axis = 0; input_axis < perm_values.size(); ++input_axis) {
             const size_t output_axis = static_cast<size_t>(params[input_axis]);
-            perm_values[perm_values.size() - 1 - output_axis] = static_cast<int64_t>(perm_values.size() - 1 - input_axis);
+            perm_values[perm_values.size() - 1 - output_axis] =
+                static_cast<int64_t>(perm_values.size() - 1 - input_axis);
         }
     }
     return perm_values;
@@ -167,9 +168,9 @@ std::map<std::string, GgmlOvGgufDecoder::Writeback> GgmlOvGgufDecoder::collect_w
         const bool is_gdn_rollback = is_gdn && is_same_shape(node->src[0], node->src[1]);
         const ggml_tensor * dest_view = node->src[1];
         const ggml_tensor * cache = node->view_src;
-        const bool is_flat = !is_conv && !is_gdn && !is_extra &&
-                             (is_conv_states_all_tensor(cache) ||
-                              (cache->ne[1] == 1 && cache->ne[2] == 1 && cache->ne[3] == 1));
+        const bool is_flat =
+            !is_conv && !is_gdn && !is_extra &&
+            (is_conv_states_all_tensor(cache) || (cache->ne[1] == 1 && cache->ne[2] == 1 && cache->ne[3] == 1));
         const size_t row_bytes = cache->ne[0] * ggml_type_size(cache->type);
         if (row_bytes == 0 || !(is_conv || is_gdn || is_extra || is_flat)) {
             continue;
@@ -212,9 +213,9 @@ void GgmlOvGgufDecoder::on_model_inputs_computed() {
             const ggml_tensor * node = m_cgraph->nodes[i];
             const bool is_gdn = node->op == GGML_OP_CPY && node->src[0]->op == GGML_OP_VIEW &&
                                 node->src[0]->src[0] != nullptr && node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET;
-            partial_state_writeback |= node->op == GGML_OP_CPY && node->view_src != nullptr &&
-                                       is_recurrent_cache(node->view_src) && (is_conv_state_writeback(node) || is_gdn) &&
-                                       !is_full_single_slot_writeback(node);
+            partial_state_writeback |=
+                node->op == GGML_OP_CPY && node->view_src != nullptr && is_recurrent_cache(node->view_src) &&
+                (is_conv_state_writeback(node) || is_gdn) && !is_full_single_slot_writeback(node);
         }
         if (m_is_static && partial_state_writeback) {
             // Valid tokens of a padded static chunk; keeps padding out of the recurrent state.
@@ -483,8 +484,7 @@ int GgmlOvGgufDecoder::compute_op_case(const ggml_tensor * node) const {
         if (node->src[0]->op == GGML_OP_VIEW) {
             if (is_same_shape(node->src[0]->src[0], node->src[0])) {
                 op_case = 1;
-            } else if (!m_model_params.has_rs_rollback &&
-                       node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET) {
+            } else if (!m_model_params.has_rs_rollback && node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET) {
                 // GDN attention is routed directly to this VIEW by get_output_names().
                 op_case = 3;
             } else if (node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET) {
@@ -662,8 +662,9 @@ std::vector<std::string> GgmlOvGgufDecoder::get_input_names(int node_idx) const 
 ov::Any GgmlOvGgufDecoder::get_attribute(const std::string & name) const {
     const ggml_tensor * node = m_node_idx >= 0 ? m_node_info_list[m_node_idx].node : nullptr;
     if (name == "rope_config") {
-        return rope_config_from_params(node != nullptr && node->op == GGML_OP_ROPE ? node->op_params : m_model_params.rope_params,
-                                       m_model_params.mixed_rope_params);
+        return rope_config_from_params(
+            node != nullptr && node->op == GGML_OP_ROPE ? node->op_params : m_model_params.rope_params,
+            m_model_params.mixed_rope_params);
     }
     if (name == "swa_window_size") {
         return m_compute_params.swa_window;
@@ -676,250 +677,358 @@ ov::Any GgmlOvGgufDecoder::get_attribute(const std::string & name) const {
     const bool recurrent_copy = node->op == GGML_OP_CPY && op_case >= 1 && op_case <= 3 &&
                                 is_runtime_input("rs_slot_begin_" + m_node_info_list[m_node_idx].node_name);
     switch (node->op) {
-        case GGML_OP_NONE: {
-            if (name == "data" || name == "quant_type") {
-                const auto node_name = tensor_ov_name(node);
-                if (m_model_weights.find(node_name) != m_model_weights.end()) {
-                    if (name == "data") {
-                        const size_t nbytes = ggml_nbytes(node);
-                        return ov::Tensor(ov::element::u8, ov::Shape{nbytes}, node->data);
-                    }
-                    return std::string(ggml_type_name(node->type));
+    case GGML_OP_NONE: {
+        if (name == "data" || name == "quant_type") {
+            const auto node_name = tensor_ov_name(node);
+            if (m_model_weights.find(node_name) != m_model_weights.end()) {
+                if (name == "data") {
+                    const size_t nbytes = ggml_nbytes(node);
+                    return ov::Tensor(ov::element::u8, ov::Shape{nbytes}, node->data);
                 }
+                return std::string(ggml_type_name(node->type));
+            }
+        }
+        break;
+    }
+
+    case GGML_OP_SCALE:
+        if (name == "axis" && op_case == 1 && is_runtime_input("cache_rs_reset_idx")) {
+            return int64_t{2};
+        }
+        if (name == "scale") {
+            return op_param_float(node, 0);
+        }
+        if (name == "bias") {
+            return op_param_float(node, 1);
+        }
+        break;
+
+    case GGML_OP_CPY:
+        // A full single-slot recurrent-state writeback (op_case 7: GDN state, 8: conv state) replaces the
+        // whole flat cache; it is expressed as an update at offset 0 so the cache storage is rebound.
+        if (name == "axis") {
+            if (recurrent_copy) {
+                return int64_t{2};
+            }
+            if (op_case >= 4 && op_case <= 8) {
+                return int64_t{3};
+            }
+        }
+        if (name == "destination_offset" && op_case >= 4 && op_case <= 6) {
+            return static_cast<int64_t>(node->view_offs / ggml_type_size(node->type));
+        }
+        if (name == "destination_offset" && (op_case == 7 || op_case == 8)) {
+            return int64_t{0};
+        }
+        if (name == "source_slice" && recurrent_copy) {
+            if (op_case == 1) {
+                // The state tail of the GATED_DELTA_NET result holds exactly the copied elements, in rows
+                // of the result's packed width (S_v * H).
+                const ggml_tensor * gdn = node->src[0]->src[0];
+                OPENVINO_ASSERT(gdn->ne[0] > 0 && ggml_nelements(node) % gdn->ne[0] == 0,
+                                "GDN copy must cover whole packed rows");
+                return std::vector<int64_t>{2, -ggml_nelements(node) / gdn->ne[0], -1};
+            }
+            if (op_case == 2) {
+                return std::vector<int64_t>{3, 0, node->src[0]->ne[0]};
+            }
+        }
+        if (name == "reshape_target") {
+            if (recurrent_copy && op_case <= 2) {
+                return std::vector<int64_t>{1, 1, -1, node->ne[0]};
+            }
+            if (op_case >= 4 && op_case <= 8) {
+                return std::vector<int64_t>{1, 1, 1, -1};
+            }
+        }
+        break;
+
+    case GGML_OP_RESHAPE:
+        if (name == "reshape_target") {
+            const auto shape = get_shape(node);
+            std::vector<int64_t> target(shape.begin(), shape.end());
+            const int dynamic_dim = m_naive ? -1 : get_op_dynamic_dim(m_node_idx);
+            if (dynamic_dim >= 0) {
+                target[GGML_MAX_DIMS - 1 - dynamic_dim] = -1;
+            }
+            // The op_case axis is inferred unless the dynamic axis already is (a Reshape takes one -1).
+            const bool has_inferred = dynamic_dim >= 0;
+            if (op_case == 1) {
+                target[0] = 0;
+                if (!has_inferred) {
+                    target[1] = -1;
+                }
+            } else if (op_case == 2) {
+                target[0] = 0;
+                if (!has_inferred) {
+                    target[2] = -1;
+                }
+            }
+            return target;
+        }
+        if (name == "special_zero") {
+            return op_case == 1 || op_case == 2;
+        }
+        break;
+
+    case GGML_OP_CONT:
+        if (name == "cont_reshape" && !ggml_are_same_shape(node, node->src[0])) {
+            const auto shape = get_shape(node);
+            std::vector<int64_t> target(shape.begin(), shape.end());
+            const int dynamic_dim = m_naive ? -1 : get_op_dynamic_dim(m_node_idx);
+            if (dynamic_dim >= 0) {
+                target[GGML_MAX_DIMS - 1 - dynamic_dim] = -1;
+            }
+            return target;
+        }
+        [[fallthrough]];
+    case GGML_OP_VIEW:
+        if (name == "kv_view" && !m_node_extra[m_node_idx].kv_view.empty()) {
+            return m_node_extra[m_node_idx].kv_view;
+        }
+        if (name == "view_slice" || name == "view_reshape") {
+            auto description = describe_view(node, name == "view_reshape");
+            if (!description.empty()) {
+                return description;
+            }
+        }
+        if (name == "output_dynamic_axis") {
+            const int axis = m_naive ? -1 : get_op_dynamic_dim(m_node_idx);
+            return axis < 0 ? -1 : GGML_MAX_DIMS - 1 - axis;
+        }
+        break;
+
+    case GGML_OP_ROPE:
+        if (name == "rope_mode") {
+            switch (node->op_params[2]) {
+            case GGML_ROPE_TYPE_NORMAL:
+                return std::string("normal");
+            case GGML_ROPE_TYPE_NEOX:
+                return std::string("neox");
+            case GGML_ROPE_TYPE_IMROPE:
+                return std::string("imrope");
+            case GGML_ROPE_TYPE_MROPE:
+                return std::string("mrope");
+            case GGML_ROPE_TYPE_VISION:
+                return std::string("vision");
+            default:
+                throw std::runtime_error("Unsupported GGML RoPE mode: " + std::to_string(node->op_params[2]));
+            }
+        }
+        if (name == "rope_offset") {
+            return static_cast<int64_t>(node->op_params[15]);
+        }
+        break;
+
+    case GGML_OP_RMS_NORM:
+    case GGML_OP_NORM:
+    case GGML_OP_L2_NORM:
+        if (name == "eps") {
+            return op_param_float(node, 0);
+        }
+        break;
+
+    case GGML_OP_SOFT_MAX:
+        if (name == "scale") {
+            return op_param_float(node, 0);
+        }
+        if (name == "max_bias") {
+            return op_param_float(node, 1);
+        }
+        break;
+
+    case GGML_OP_FLASH_ATTN_EXT:
+        if (name == "scale") {
+            return op_param_float(node, 0);
+        }
+        if (name == "max_bias") {
+            return op_param_float(node, 1);
+        }
+        if (name == "kq_soft_cap") {
+            return op_param_float(node, 2);
+        }
+        if (name == "has_mask") {
+            return node->src[3] != nullptr;
+        }
+        // Stateful graphs keep the fused SDPA, which the stateful-SDPA fusion expects.
+        if (name == "manual_gqa_attention") {
+            return !m_is_stateful && ggml_openvino_manual_gqa_enabled();
+        }
+        // Fold a small attention scale into Q (see ggml_openvino_scale_reorder_enabled).
+        if (name == "prescale_q") {
+            return ggml_openvino_scale_reorder_enabled();
+        }
+        break;
+
+    case GGML_OP_GLU:
+        // GLU family (SWIGLU / GEGLU / SWIGLU_OAI): op_params[1]=swapped, [2]=alpha, [3]=limit.
+        if (name == "swapped") {
+            return node->op_params[1] != 0;
+        }
+        if (name == "glu_alpha") {
+            return op_param_float(node, 2);
+        }
+        if (name == "glu_limit") {
+            return op_param_float(node, 3);
+        }
+        break;
+
+    case GGML_OP_ARGSORT:
+        if (name == "sort_order") {
+            return node->op_params[0];
+        }
+        break;
+
+    case GGML_OP_CLAMP:
+        if (name == "clamp_min") {
+            return op_param_float(node, 0);
+        }
+        if (name == "clamp_max") {
+            return op_param_float(node, 1);
+        }
+        break;
+
+    case GGML_OP_CONCAT:
+        if (name == "concat_axis") {
+            return node->op_params[0];
+        }
+        break;
+
+    case GGML_OP_FILL:
+        if (is_recurrent_state_reset(node)) {
+            // presented to the frontend as SCALE by 0 on the cache view
+            if (name == "axis" && op_case == 1 && is_runtime_input("cache_rs_reset_idx")) {
+                return int64_t{2};
+            }
+            if (name == "scale" || name == "bias") {
+                return 0.0f;
             }
             break;
         }
+        if (name == "fill_value") {
+            return op_param_float(node, 0);
+        }
+        break;
 
-        case GGML_OP_SCALE:
-            if (name == "axis" && op_case == 1 && is_runtime_input("cache_rs_reset_idx")) return int64_t{2};
-            if (name == "scale") return op_param_float(node, 0);
-            if (name == "bias") return op_param_float(node, 1);
-            break;
+    case GGML_OP_TOP_K:
+        if (name == "k") {
+            return static_cast<int64_t>(node->ne[0]);
+        }
+        break;
 
-        case GGML_OP_CPY:
-            // A full single-slot recurrent-state writeback (op_case 7: GDN state, 8: conv state) replaces the
-            // whole flat cache; it is expressed as an update at offset 0 so the cache storage is rebound.
-            if (name == "axis") {
-                if (recurrent_copy) return int64_t{2};
-                if (op_case >= 4 && op_case <= 8) return int64_t{3};
+    case GGML_OP_REPEAT:
+        if (name == "repeats") {
+            OPENVINO_ASSERT(node->src[0] != nullptr, "REPEAT requires a source operand");
+            const auto input_shape = get_shape(node->src[0]);
+            const auto output_shape = get_shape(node);
+            std::vector<int64_t> repeats(input_shape.size(), 1);
+            for (size_t axis = 0; axis < repeats.size(); ++axis) {
+                OPENVINO_ASSERT(input_shape[axis] > 0 && output_shape[axis] % input_shape[axis] == 0,
+                                "REPEAT output dimensions must be integer multiples of the input dimensions");
+                repeats[axis] = static_cast<int64_t>(output_shape[axis] / input_shape[axis]);
             }
-            if (name == "destination_offset" && op_case >= 4 && op_case <= 6) {
-                return static_cast<int64_t>(node->view_offs / ggml_type_size(node->type));
-            }
-            if (name == "destination_offset" && (op_case == 7 || op_case == 8)) {
-                return int64_t{0};
-            }
-            if (name == "source_slice" && recurrent_copy) {
-                if (op_case == 1) {
-                    // The state tail of the GATED_DELTA_NET result holds exactly the copied elements, in rows
-                    // of the result's packed width (S_v * H).
-                    const ggml_tensor * gdn = node->src[0]->src[0];
-                    OPENVINO_ASSERT(gdn->ne[0] > 0 && ggml_nelements(node) % gdn->ne[0] == 0,
-                                    "GDN copy must cover whole packed rows");
-                    return std::vector<int64_t>{2, -ggml_nelements(node) / gdn->ne[0], -1};
-                }
-                if (op_case == 2) return std::vector<int64_t>{3, 0, node->src[0]->ne[0]};
-            }
-            if (name == "reshape_target") {
-                if (recurrent_copy && op_case <= 2) return std::vector<int64_t>{1, 1, -1, node->ne[0]};
-                if (op_case >= 4 && op_case <= 8) return std::vector<int64_t>{1, 1, 1, -1};
-            }
-            break;
+            return repeats;
+        }
+        break;
 
-        case GGML_OP_RESHAPE:
-            if (name == "reshape_target") {
-                const auto shape = get_shape(node);
-                std::vector<int64_t> target(shape.begin(), shape.end());
-                const int dynamic_dim = m_naive ? -1 : get_op_dynamic_dim(m_node_idx);
-                if (dynamic_dim >= 0) target[GGML_MAX_DIMS - 1 - dynamic_dim] = -1;
-                // The op_case axis is inferred unless the dynamic axis already is (a Reshape takes one -1).
-                const bool has_inferred = dynamic_dim >= 0;
-                if (op_case == 1) {
-                    target[0] = 0;
-                    if (!has_inferred) target[1] = -1;
-                } else if (op_case == 2) {
-                    target[0] = 0;
-                    if (!has_inferred) target[2] = -1;
-                }
-                return target;
-            }
-            if (name == "special_zero") return op_case == 1 || op_case == 2;
-            break;
+    case GGML_OP_PERMUTE:
+        if (name == "perm") {
+            return permute_order_from_params(node->op_params);
+        }
+        break;
 
-        case GGML_OP_CONT:
-            if (name == "cont_reshape" && !ggml_are_same_shape(node, node->src[0])) {
-                const auto shape = get_shape(node);
-                std::vector<int64_t> target(shape.begin(), shape.end());
-                const int dynamic_dim = m_naive ? -1 : get_op_dynamic_dim(m_node_idx);
-                if (dynamic_dim >= 0) target[GGML_MAX_DIMS - 1 - dynamic_dim] = -1;
-                return target;
-            }
-            [[fallthrough]];
-        case GGML_OP_VIEW:
-            if (name == "kv_view" && !m_node_extra[m_node_idx].kv_view.empty()) {
-                return m_node_extra[m_node_idx].kv_view;
-            }
-            if (name == "view_slice" || name == "view_reshape") {
-                auto description = describe_view(node, name == "view_reshape");
-                if (!description.empty()) return description;
-            }
-            if (name == "output_dynamic_axis") {
-                const int axis = m_naive ? -1 : get_op_dynamic_dim(m_node_idx);
-                return axis < 0 ? -1 : GGML_MAX_DIMS - 1 - axis;
-            }
-            break;
+    case GGML_OP_IM2COL:
+        if (name == "im2col_params") {
+            return std::vector<int32_t>(node->op_params, node->op_params + 7);
+        }
+        break;
 
-        case GGML_OP_ROPE:
-            if (name == "rope_mode") {
-                switch (node->op_params[2]) {
-                    case GGML_ROPE_TYPE_NORMAL: return std::string("normal");
-                    case GGML_ROPE_TYPE_NEOX: return std::string("neox");
-                    case GGML_ROPE_TYPE_IMROPE: return std::string("imrope");
-                    case GGML_ROPE_TYPE_MROPE: return std::string("mrope");
-                    case GGML_ROPE_TYPE_VISION: return std::string("vision");
-                    default: throw std::runtime_error("Unsupported GGML RoPE mode: " + std::to_string(node->op_params[2]));
-                }
-            }
-            if (name == "rope_offset") return static_cast<int64_t>(node->op_params[15]);
-            break;
+    case GGML_OP_IM2COL_3D:
+        if (name == "im2col_params") {
+            return std::vector<int32_t>(node->op_params, node->op_params + 10);
+        }
+        break;
 
-        case GGML_OP_RMS_NORM:
-        case GGML_OP_NORM:
-        case GGML_OP_L2_NORM:
-            if (name == "eps") return op_param_float(node, 0);
-            break;
+    case GGML_OP_CONV_2D:
+    case GGML_OP_CONV_2D_DW:
+        if (name == "conv_params") {
+            return std::vector<int64_t>(node->op_params, node->op_params + 6);
+        }
+        break;
 
-        case GGML_OP_SOFT_MAX:
-            if (name == "scale") return op_param_float(node, 0);
-            if (name == "max_bias") return op_param_float(node, 1);
-            break;
+    case GGML_OP_CONV_TRANSPOSE_1D:
+        if (name == "conv_params") {
+            return std::vector<int64_t>(node->op_params, node->op_params + 3);
+        }
+        break;
 
-        case GGML_OP_FLASH_ATTN_EXT:
-            if (name == "scale") return op_param_float(node, 0);
-            if (name == "max_bias") return op_param_float(node, 1);
-            if (name == "kq_soft_cap") return op_param_float(node, 2);
-            if (name == "has_mask") return node->src[3] != nullptr;
-            // Stateful graphs keep the fused SDPA, which the stateful-SDPA fusion expects.
-            if (name == "manual_gqa_attention") return !m_is_stateful && ggml_openvino_manual_gqa_enabled();
-            // Fold a small attention scale into Q (see ggml_openvino_scale_reorder_enabled).
-            if (name == "prescale_q") return ggml_openvino_scale_reorder_enabled();
-            break;
+    case GGML_OP_CONV_TRANSPOSE_2D:
+        if (name == "conv_params") {
+            return std::vector<int64_t>(node->op_params, node->op_params + 1);
+        }
+        break;
 
-        case GGML_OP_GLU:
-            // GLU family (SWIGLU / GEGLU / SWIGLU_OAI): op_params[1]=swapped, [2]=alpha, [3]=limit.
-            if (name == "swapped") return node->op_params[1] != 0;
-            if (name == "glu_alpha") return op_param_float(node, 2);
-            if (name == "glu_limit") return op_param_float(node, 3);
-            break;
+    case GGML_OP_CONV_3D:
+        if (name == "conv_params") {
+            return std::vector<int64_t>(node->op_params, node->op_params + 12);
+        }
+        break;
 
-        case GGML_OP_ARGSORT:
-            if (name == "sort_order") return node->op_params[0];
-            break;
+    case GGML_OP_UPSCALE:
+        if (name == "interpolation_mode") {
+            return node->op_params[0];
+        }
+        if (name == "upscale_sizes") {
+            return std::vector<int64_t>{node->ne[1], node->ne[0]};
+        }
+        break;
 
-        case GGML_OP_CLAMP:
-            if (name == "clamp_min") return op_param_float(node, 0);
-            if (name == "clamp_max") return op_param_float(node, 1);
-            break;
+    case GGML_OP_PAD:
+        if (name == "pad_params") {
+            return std::vector<int32_t>(node->op_params, node->op_params + 8);
+        }
+        if (name == "pad_circular") {
+            return node->op_params[8] != 0;
+        }
+        break;
 
-        case GGML_OP_CONCAT:
-            if (name == "concat_axis") return node->op_params[0];
-            break;
+    case GGML_OP_TRI:
+        if (name == "tri_type") {
+            return node->op_params[0];
+        }
+        break;
 
-        case GGML_OP_FILL:
-            if (is_recurrent_state_reset(node)) {
-                // presented to the frontend as SCALE by 0 on the cache view
-                if (name == "axis" && op_case == 1 && is_runtime_input("cache_rs_reset_idx")) return int64_t{2};
-                if (name == "scale" || name == "bias") return 0.0f;
-                break;
-            }
-            if (name == "fill_value") return op_param_float(node, 0);
-            break;
+    case GGML_OP_POOL_2D:
+        // {op, k0, k1, s0, s1, p0, p1}
+        if (name == "pool_params") {
+            return std::vector<int32_t>(node->op_params, node->op_params + 7);
+        }
+        break;
 
-        case GGML_OP_TOP_K:
-            if (name == "k") return static_cast<int64_t>(node->ne[0]);
-            break;
+    case GGML_OP_ROLL:
+        if (name == "roll_shifts") {
+            return std::vector<int32_t>(node->op_params, node->op_params + 4);
+        }
+        break;
 
-        case GGML_OP_REPEAT:
-            if (name == "repeats") {
-                OPENVINO_ASSERT(node->src[0] != nullptr, "REPEAT requires a source operand");
-                const auto input_shape = get_shape(node->src[0]);
-                const auto output_shape = get_shape(node);
-                std::vector<int64_t> repeats(input_shape.size(), 1);
-                for (size_t axis = 0; axis < repeats.size(); ++axis) {
-                    OPENVINO_ASSERT(input_shape[axis] > 0 && output_shape[axis] % input_shape[axis] == 0,
-                                    "REPEAT output dimensions must be integer multiples of the input dimensions");
-                    repeats[axis] = static_cast<int64_t>(output_shape[axis] / input_shape[axis]);
-                }
-                return repeats;
-            }
-            break;
+    case GGML_OP_SET:
+        if (name == "set_offset_elems") {
+            return static_cast<int64_t>(static_cast<size_t>(reinterpret_cast<const uint32_t *>(node->op_params)[3]) /
+                                        ggml_type_size(node->type));
+        }
+        break;
 
-        case GGML_OP_PERMUTE:
-            if (name == "perm") return permute_order_from_params(node->op_params);
-            break;
-
-        case GGML_OP_IM2COL:
-            if (name == "im2col_params") return std::vector<int32_t>(node->op_params, node->op_params + 7);
-            break;
-
-        case GGML_OP_IM2COL_3D:
-            if (name == "im2col_params") return std::vector<int32_t>(node->op_params, node->op_params + 10);
-            break;
-
-        case GGML_OP_CONV_2D:
-        case GGML_OP_CONV_2D_DW:
-            if (name == "conv_params") return std::vector<int64_t>(node->op_params, node->op_params + 6);
-            break;
-
-        case GGML_OP_CONV_TRANSPOSE_1D:
-            if (name == "conv_params") return std::vector<int64_t>(node->op_params, node->op_params + 3);
-            break;
-
-        case GGML_OP_CONV_TRANSPOSE_2D:
-            if (name == "conv_params") return std::vector<int64_t>(node->op_params, node->op_params + 1);
-            break;
-
-        case GGML_OP_CONV_3D:
-            if (name == "conv_params") return std::vector<int64_t>(node->op_params, node->op_params + 12);
-            break;
-
-        case GGML_OP_UPSCALE:
-            if (name == "interpolation_mode") return node->op_params[0];
-            if (name == "upscale_sizes") return std::vector<int64_t>{node->ne[1], node->ne[0]};
-            break;
-
-        case GGML_OP_PAD:
-            if (name == "pad_params") return std::vector<int32_t>(node->op_params, node->op_params + 8);
-            if (name == "pad_circular") return node->op_params[8] != 0;
-            break;
-
-        case GGML_OP_TRI:
-            if (name == "tri_type") return node->op_params[0];
-            break;
-
-        case GGML_OP_POOL_2D:
-            // {op, k0, k1, s0, s1, p0, p1}
-            if (name == "pool_params") return std::vector<int32_t>(node->op_params, node->op_params + 7);
-            break;
-
-        case GGML_OP_ROLL:
-            if (name == "roll_shifts") return std::vector<int32_t>(node->op_params, node->op_params + 4);
-            break;
-
-        case GGML_OP_SET:
-            if (name == "set_offset_elems") {
-                return static_cast<int64_t>(static_cast<size_t>(reinterpret_cast<const uint32_t *>(node->op_params)[3]) /
-                                            ggml_type_size(node->type));
-            }
-            break;
-
-        default:
-            break;
+    default:
+        break;
     }
 
-    if (name == "output_type" || name == "dst_type") return get_ov_type(node);
+    if (name == "output_type" || name == "dst_type") {
+        return get_ov_type(node);
+    }
     if (name == "is_swa") {
-        if (auto layer = extract_layer_from_name(node->name); layer.has_value()) return is_swa_layer(layer.value()) != 0;
+        if (auto layer = extract_layer_from_name(node->name); layer.has_value()) {
+            return is_swa_layer(layer.value()) != 0;
+        }
         return false;
     }
     if (name == "view_offset_bytes") {
@@ -930,11 +1039,23 @@ ov::Any GgmlOvGgufDecoder::get_attribute(const std::string & name) const {
         }
         return static_cast<int64_t>(offset);
     }
-    if (name == "view_input_strides" && node->src[0] != nullptr) return std::vector<int64_t>{(int64_t) node->src[0]->nb[0], (int64_t) node->src[0]->nb[1], (int64_t) node->src[0]->nb[2], (int64_t) node->src[0]->nb[3]};
-    if (name == "view_output_strides") return std::vector<int64_t>{(int64_t) node->nb[0], (int64_t) node->nb[1], (int64_t) node->nb[2], (int64_t) node->nb[3]};
-    if (name == "input_ggml_shape" && node->src[0] != nullptr) return get_shape(node->src[0]);
-    if (name == "gdn_state_slots" && node->op == GGML_OP_GATED_DELTA_NET) return static_cast<int64_t>(node->op_params[0]);
-    if (name == "force_ref") return false;
+    if (name == "view_input_strides" && node->src[0] != nullptr) {
+        return std::vector<int64_t>{(int64_t) node->src[0]->nb[0], (int64_t) node->src[0]->nb[1],
+                                    (int64_t) node->src[0]->nb[2], (int64_t) node->src[0]->nb[3]};
+    }
+    if (name == "view_output_strides") {
+        return std::vector<int64_t>{(int64_t) node->nb[0], (int64_t) node->nb[1], (int64_t) node->nb[2],
+                                    (int64_t) node->nb[3]};
+    }
+    if (name == "input_ggml_shape" && node->src[0] != nullptr) {
+        return get_shape(node->src[0]);
+    }
+    if (name == "gdn_state_slots" && node->op == GGML_OP_GATED_DELTA_NET) {
+        return static_cast<int64_t>(node->op_params[0]);
+    }
+    if (name == "force_ref") {
+        return false;
+    }
     return ov::Any{};
 }
 
@@ -958,10 +1079,14 @@ std::vector<int64_t> GgmlOvGgufDecoder::describe_view(const ggml_tensor * node, 
         const int64_t state_rows = static_cast<int64_t>(src->op_params[0]) * src->src[2]->ne[0] * src->src[2]->ne[3];
         if (offset == 0) {
             // [n_seqs, tokens, heads, head_size]; n_seqs is fixed for the converted model (can_reuse_for).
-            if (reshape) return {node->ne[3], -1, node->ne[1], node->ne[0]};
+            if (reshape) {
+                return {node->ne[3], -1, node->ne[1], node->ne[0]};
+            }
             return {2, 0, -state_rows};
         }
-        if (reshape) return {node->ne[3], node->ne[2], node->ne[1], node->ne[0]};
+        if (reshape) {
+            return {node->ne[3], node->ne[2], node->ne[1], node->ne[0]};
+        }
         return {2, -state_rows, state_rows};
     }
 
@@ -1037,7 +1162,9 @@ std::pair<std::vector<int64_t>, std::vector<std::string>> GgmlOvGgufDecoder::des
     const int64_t es = static_cast<int64_t>(ggml_type_size(cache->type));
     const int64_t * ne = node->ne;
     const size_t * nb = node->nb;
-    const auto bytes = [&](int64_t elements) { return static_cast<size_t>(elements * es); };
+    const auto bytes = [&](int64_t elements) {
+        return static_cast<size_t>(elements * es);
+    };
 
     if (cache->ne[1] == 1 && cache->ne[2] == 1 && cache->ne[3] == 1) {
         if (ne[3] != 1 || nb[0] != bytes(1) || nb[2] != bytes(ne[0]) || nb[1] % es != 0) {
@@ -1047,8 +1174,8 @@ std::pair<std::vector<int64_t>, std::vector<std::string>> GgmlOvGgufDecoder::des
         if (width != ne[0] * ne[2] || offset % bytes(width) != 0 || cache->ne[0] % width != 0) {
             return {};
         }
-        std::vector<int64_t> d{1, width, ne[2], ne[0], 1, static_cast<int64_t>(offset / bytes(width)), 0, 0, 2, 1, 3,
-                               ne[1]};
+        std::vector<int64_t> d{1, width, ne[2], ne[0], 1, static_cast<int64_t>(offset / bytes(width)),
+                               0, 0,     2,     1,     3, ne[1]};
         // Self-attention grows with the decoded tokens; cross-attention reads the fixed encoder length.
         if (masked_attention && m_compute_params.attention_size == ne[1]) {
             return {d, {"attention_size"}};
@@ -1137,8 +1264,8 @@ void GgmlOvGgufDecoder::compute_node_dynamic_dims() {
                     m_node_dynamic_dims[src] = 1;
                     continue;
                 }
-                if (node->op == GGML_OP_VIEW && src->op == GGML_OP_NONE && is_kvcache(src, node) &&
-                    src->ne[1] > 1 && !m_model_is_splitted) {
+                if (node->op == GGML_OP_VIEW && src->op == GGML_OP_NONE && is_kvcache(src, node) && src->ne[1] > 1 &&
+                    !m_model_is_splitted) {
                     m_node_dynamic_dims[src] = 1;
                     continue;
                 }

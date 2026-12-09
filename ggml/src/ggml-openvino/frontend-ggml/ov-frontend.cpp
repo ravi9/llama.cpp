@@ -1,7 +1,6 @@
 // frontend.h implemented with the in-tree GGML-to-OpenVINO translator (ov::frontend::ggml).
 
 #include "../frontend.h"
-
 #include "frontend.h"
 #include "input_model.h"
 #include "legacy-decoder.h"
@@ -9,18 +8,19 @@
 
 #include <memory>
 
-std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(ggml_cgraph * cgraph,
-                                                        const ModelParams & model_params,
-                                                        const ComputeParams & compute_params,
-                                                        const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights,
-                                                        bool is_static,
-                                                        bool is_stateful,
-                                                        bool model_is_splitted,
-                                                        bool is_prefill,
-                                                        int prefill_chunk_size) {
-    auto decoder = std::make_shared<GgmlOvLegacyDecoder>(cgraph, model_params, compute_params, model_weights, is_static,
-                                                         is_stateful, model_is_splitted, is_prefill,
-                                                         prefill_chunk_size);
+std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(
+    ggml_cgraph * cgraph,
+    const ModelParams & model_params,
+    const ComputeParams & compute_params,
+    const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights,
+    bool is_static,
+    bool is_stateful,
+    bool model_is_splitted,
+    bool is_prefill,
+    int prefill_chunk_size) {
+    auto decoder =
+        std::make_shared<GgmlOvLegacyDecoder>(cgraph, model_params, compute_params, model_weights, is_static,
+                                              is_stateful, model_is_splitted, is_prefill, prefill_chunk_size);
     decoder->initialize();
     return decoder;
 }

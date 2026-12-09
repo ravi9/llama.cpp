@@ -1,9 +1,8 @@
 #include "ggml-openvino-extra.h"
 
-#include "frontend.h"
-
 #include "device/npu_config.h"
 #include "device/npu_quant_policy.h"
+#include "frontend.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 #include "model-cache.h"

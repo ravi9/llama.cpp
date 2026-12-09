@@ -28,15 +28,16 @@ struct ggml_openvino_op_support {
 };
 
 // Creates the frontend's decoder for a graph and runs its analysis (GgmlOvDecoder::initialize).
-std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(ggml_cgraph * cgraph,
-                                                        const ModelParams & model_params,
-                                                        const ComputeParams & compute_params,
-                                                        const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights,
-                                                        bool is_static,
-                                                        bool is_stateful = false,
-                                                        bool model_is_splitted = false,
-                                                        bool is_prefill = false,
-                                                        int prefill_chunk_size = 256);
+std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(
+    ggml_cgraph * cgraph,
+    const ModelParams & model_params,
+    const ComputeParams & compute_params,
+    const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights,
+    bool is_static,
+    bool is_stateful = false,
+    bool model_is_splitted = false,
+    bool is_prefill = false,
+    int prefill_chunk_size = 256);
 
 // Same, for a naive (single-op) graph, e.g. from test-backend-ops.
 std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(

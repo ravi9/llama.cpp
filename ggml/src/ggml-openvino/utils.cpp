@@ -1,8 +1,8 @@
 #include "utils.h"
 
-#include "frontend.h"
 #include "device/npu_config.h"
 #include "device/npu_quant_policy.h"
+#include "frontend.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
 #include "ggml-openvino.h"
@@ -1543,8 +1543,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 r_ctx->infer_request_cache.erase(key);
             }
             auto weight_names = get_weight_names(cgraph);
-            ggml_decoder = ov_frontend_make_decoder(cgraph, m_params, c_params, weight_names,
-                                                          is_static, r_ctx->stateful, model_is_splitted);
+            ggml_decoder = ov_frontend_make_decoder(cgraph, m_params, c_params, weight_names, is_static,
+                                                    r_ctx->stateful, model_is_splitted);
             ggml_decoder->device = device;
             const std::string model_cache_dir = ggml_openvino_model_cache_dir();
             const std::string exact_key = cache_enabled ? compiled_graph_key(cgraph, *ggml_decoder, device) : "";
@@ -1719,7 +1719,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 auto model_weights = GgmlOvDecoder::create_weight_nodes(cgraph);
 
                 ggml_decoder = ov_frontend_make_decoder(cgraph, m_params, c_params, model_weights, is_static,
-                                                               r_ctx->stateful, model_is_splitted);
+                                                        r_ctx->stateful, model_is_splitted);
                 ggml_decoder->device = device;
                 decoder_end_time = ggml_time_us();
 
@@ -2155,8 +2155,8 @@ static void build_static_model(const static_build_args & a,
             }
         }
         // A KV-only prefill model keeps only the cache outputs (pass::KeepCacheResults), in decoder order.
-        for (const auto & name : decoder->is_kv_only_outputs() ? decoder->get_cache_output_names() :
-                                                                 decoder->get_model_output_name_set()) {
+        for (const auto & name :
+             decoder->is_kv_only_outputs() ? decoder->get_cache_output_names() : decoder->get_model_output_name_set()) {
             names_out.push_back(name);
         }
         if (names_in.size() != compiled_model.inputs().size() || names_out.size() != compiled_model.outputs().size()) {
@@ -3498,17 +3498,6 @@ const ggml_tensor * find_inp_pos_tensor(ggml_cgraph * cgraph) {
         }
     }
     return nullptr;
-}
-
-int64_t get_inp_tok_n_tokens(ggml_cgraph * cgraph) {
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        auto * op = cgraph->nodes[i];
-        if (op->src[1] && GgmlOvDecoder::is_inp_tok(op->src[1], op)) {
-            return op->src[1]->ne[0];
-        }
-    }
-    GGML_LOG_ERROR("get_inp_tok_n_tokens: input tokens not found in cgraph");
-    throw std::runtime_error("get_inp_tok_n_tokens: input tokens not found in cgraph");
 }
 
 const ggml_tensor * get_inp_pos_tensor(ggml_cgraph * cgraph) {

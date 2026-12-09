@@ -320,9 +320,6 @@ const ggml_tensor * find_inp_pos_tensor(struct ggml_cgraph * cgraph);  // nullpt
 
 const ggml_tensor * get_inp_pos_tensor(struct ggml_cgraph * cgraph);
 
-// token count of the input-token GET_ROWS, for graphs without ROPE
-int64_t get_inp_tok_n_tokens(struct ggml_cgraph * cgraph);
-
 int64_t get_inp_pos_n_tokens(struct ggml_cgraph * cgraph, const ggml_tensor * inp_pos);
 
 bool get_is_prefill(struct ggml_cgraph * cgraph, const ggml_tensor * inp_pos);

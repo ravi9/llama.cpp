@@ -116,7 +116,7 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 
 | File | Content |
 |---|---|
-| `CMakeLists.txt` | Finds OpenVINO (Runtime, Threading) and OpenCL; builds every `*.cpp` file of the tree |
+| `CMakeLists.txt` | Finds OpenVINO (Runtime, Threading) and OpenCL; builds the shared `*.cpp` files and the selected frontend directory (`frontend-ggml/` or `frontend-gguf/`) |
 | `ggml-openvino.cpp` | Backend, device and buffer interfaces |
 | `supports-op.cpp` | Op support checks, including the replay op checks |
 | `ggml-openvino-extra.cpp` | Variable registry (`env_vars[]`), value checks, device selection, requant policy, KV window helpers |

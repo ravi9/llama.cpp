@@ -86,7 +86,8 @@ ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
     switch (op->op) {
     case GGML_OP_UNARY:
         if (supported_unary_ops.find(ggml_get_unary_op(op)) == supported_unary_ops.end()) {
-            return {false, "unary op " + std::string(ggml_unary_op_name(ggml_get_unary_op(op))) + " has no op translator"};
+            return {false,
+                    "unary op " + std::string(ggml_unary_op_name(ggml_get_unary_op(op))) + " has no op translator"};
         }
         break;
     case GGML_OP_GLU:
@@ -104,8 +105,9 @@ ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
     if (op->op == GGML_OP_GATED_DELTA_NET && op->src[3]->ne[0] != 1 &&
         (op->op_params[0] > 1 || ggml_openvino_gdn_native_state_enabled()) &&
         !ov::frontend::ggml::op::gdn_per_key_gate_supported()) {
-        const char * reason = "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate "
-                              "for state snapshots or the native state layout";
+        const char * reason =
+            "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate "
+            "for state snapshots or the native state layout";
         if (ggml_openvino_gdn_native_state_enabled()) {
             // the CPU fallback reads the state in the ggml layout and would silently corrupt it
             GGML_ABORT("ggml-openvino: GGML_OPENVINO_GDN_NATIVE_STATE is set, but %s", reason);

@@ -1,7 +1,6 @@
 #include "ggml-decoder.h"
 
 #include "frontend.h"
-
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
 #include "ggml-openvino.h"
@@ -86,7 +85,8 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
     validate_cgraph();
 }
 
-GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph, const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights) {
+GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
+                             const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights) {
     m_cgraph = cgraph;
     m_model_weights = model_weights;
     m_naive = true;
@@ -425,8 +425,7 @@ std::string GgmlOvDecoder::graph_input_ov_name(const ggml_tensor * tensor, const
             return tensor_ov_name(tensor) + "_swa";
         }
     }
-    if (!m_model_params.swa_layers.empty() && is_kv_idx(tensor, op) &&
-        op->src[2] != nullptr) {
+    if (!m_model_params.swa_layers.empty() && is_kv_idx(tensor, op) && op->src[2] != nullptr) {
         // same as the masks: the full and the sliding-window cache get KV write indices of the same name
         const ggml_tensor * cache = op->src[2]->view_src != nullptr ? op->src[2]->view_src : op->src[2];
         auto layer = extract_layer_from_name(cache->name);
@@ -574,8 +573,7 @@ static const ggml_tensor * softmax_scores_source(const ggml_tensor * scores) {
     return scores;
 }
 
-std::vector<float> GgmlOvDecoder::bilinear_antialias_projection(size_t input_size, size_t output_size,
-                                                                bool transpose) {
+std::vector<float> GgmlOvDecoder::bilinear_antialias_projection(size_t input_size, size_t output_size, bool transpose) {
     std::vector<float> weights(input_size * output_size, 0.0f);
     const float scale = static_cast<float>(output_size) / input_size;
     const float support = std::max(1.0f, 1.0f / scale);
@@ -1223,8 +1221,8 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
     // The KQ mask input is padded to this length with -inf (convert_ggml_input_to_ov).
     if (ov_frontend_kv_windows() && !is_static && ggml_openvino_is_gpu() &&
         ggml_openvino_getenv_int("GGML_OPENVINO_GPU_KV_ROUND_UP", 1) &&
-        !ggml_openvino_getenv_int("GGML_OPENVINO_STATEFUL_EXECUTION") &&
-        !compute_params.mask_name.empty() && compute_params.attention_size > 0 && model_params.ctx_per_seq > 0) {
+        !ggml_openvino_getenv_int("GGML_OPENVINO_STATEFUL_EXECUTION") && !compute_params.mask_name.empty() &&
+        compute_params.attention_size > 0 && model_params.ctx_per_seq > 0) {
         compute_params.attention_size = ggml_openvino_gpu_kv_window(compute_params.attention_size,
                                                                     model_params.ctx_per_seq, compute_params.input_len);
     }
@@ -1456,7 +1454,6 @@ bool GgmlOvDecoder::is_s_copy_leaf(const ggml_tensor * tensor) const {
     return false;
 }
 
-
 bool GgmlOvDecoder::node_is_used_as_src(const int node_idx) {
     ggml_tensor * node = m_cgraph->nodes[node_idx];
     for (int i = node_idx; i < m_cgraph->n_nodes; i++) {
@@ -1570,8 +1567,8 @@ void GgmlOvDecoder::compute_model_outputs() {
             continue;
         }
         const bool runtime_recurrent_write = !m_naive && is_recurrent_cache(cur_node->view_src) &&
-                                              is_inplace_op(cur_node) &&
-                                              (is_recurrent_cache_reset(cur_node) || !m_is_static);
+                                             is_inplace_op(cur_node) &&
+                                             (is_recurrent_cache_reset(cur_node) || !m_is_static);
         if (is_inplace_op(cur_node) && ggml_nbytes(cur_node) == 0 && !runtime_recurrent_write) {
             continue;
         }

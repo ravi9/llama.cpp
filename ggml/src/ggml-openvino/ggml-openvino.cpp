@@ -1,10 +1,10 @@
 #include "ggml-openvino.h"
 
+#include "frontend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
-#include "frontend.h"
 #include "ggml-openvino/utils.h"
 #include "ggml-quants.h"
 #include "ggml.h"
@@ -24,7 +24,6 @@
 #include <memory>
 #include <mutex>
 #include <openvino/core/type/element_type.hpp>
-#include <openvino/core/version.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/parameter.hpp>
@@ -1970,9 +1969,9 @@ bool ggml_openvino_supports_quantized_src(const ggml_tensor * op, int i) {
 // The tensor types this backend accepts, for an op and its sources.
 ggml_openvino_op_support ggml_openvino_supports_op_types(const ggml_tensor * op) {
     static std::unordered_set<ggml_type> supported_types{
-        GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_I64,  GGML_TYPE_I32,  GGML_TYPE_Q4_0,
-        GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K,
-        GGML_TYPE_MXFP4, GGML_TYPE_Q2_0};
+        GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_I64,   GGML_TYPE_I32,
+        GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0,  GGML_TYPE_Q5_1,
+        GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_Q2_0};
 
     if (supported_types.find(op->type) == supported_types.end()) {
         return {false, "tensor type " + std::string(ggml_type_name(op->type)) + " is not supported"};
@@ -1983,7 +1982,8 @@ ggml_openvino_op_support ggml_openvino_supports_op_types(const ggml_tensor * op)
             break;
         }
         if (supported_types.find(src->type) == supported_types.end()) {
-            return {false, "src[" + std::to_string(i) + "] type " + std::string(ggml_type_name(src->type)) + " is not supported"};
+            return {false, "src[" + std::to_string(i) + "] type " + std::string(ggml_type_name(src->type)) +
+                               " is not supported"};
         }
     }
     return {true, ""};

@@ -1,14 +1,12 @@
 // frontend.h implemented with the OpenVINO GGUF frontend (openvino::frontend::gguf).
 
 #include "../frontend.h"
-
 #include "../ggml-quants.h"
-#include "ggml-backend.h"
-#include "ggml-impl.h"
-
 #include "../openvino/pass/align_eltwise_ranks.h"
 #include "../openvino/pass/keep_cache_results.h"
 #include "../openvino/pass/kv_state_seq_axis.h"
+#include "ggml-backend.h"
+#include "ggml-impl.h"
 #include "gguf-decoder.h"
 #include "gguf-settings.h"
 
@@ -26,15 +24,16 @@
 #include <set>
 #include <vector>
 
-std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(ggml_cgraph * cgraph,
-                                                        const ModelParams & model_params,
-                                                        const ComputeParams & compute_params,
-                                                        const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights,
-                                                        bool is_static,
-                                                        bool is_stateful,
-                                                        bool model_is_splitted,
-                                                        bool is_prefill,
-                                                        int prefill_chunk_size) {
+std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(
+    ggml_cgraph * cgraph,
+    const ModelParams & model_params,
+    const ComputeParams & compute_params,
+    const std::map<std::string, std::shared_ptr<ov::Node>> & model_weights,
+    bool is_static,
+    bool is_stateful,
+    bool model_is_splitted,
+    bool is_prefill,
+    int prefill_chunk_size) {
     auto decoder = std::make_shared<GgmlOvGgufDecoder>(cgraph, model_params, compute_params, model_weights, is_static,
                                                        is_stateful, model_is_splitted, is_prefill, prefill_chunk_size);
     decoder->initialize();
@@ -110,8 +109,9 @@ std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(
             }
             // the weight rule of GgmlOvDecoder::create_weight_nodes
             const ggml_tensor * base = src->view_src;
-            const bool is_weight = (base->buffer != nullptr && base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) ||
-                                   ggml_is_quantized(base->type) || (node->op == GGML_OP_MUL_MAT_ID && i == 0);
+            const bool is_weight =
+                (base->buffer != nullptr && base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) ||
+                ggml_is_quantized(base->type) || (node->op == GGML_OP_MUL_MAT_ID && i == 0);
             const auto name = GgmlOvGgufDecoder::external_view_name(src);
             if (!is_weight || weights.count(name) != 0) {
                 continue;
@@ -151,15 +151,19 @@ static bool rewrite_stateful_masks(const std::shared_ptr<ov::Model> & model) {
         return false;
     }
     using namespace ov::op;
-    auto i64 = [](int64_t v) { return v0::Constant::create(ov::element::i64, {1}, {v}); };
-    auto i64_scalar = [](int64_t v) { return v0::Constant::create(ov::element::i64, {}, {v}); };
+    auto i64 = [](int64_t v) {
+        return v0::Constant::create(ov::element::i64, {1}, {v});
+    };
+    auto i64_scalar = [](int64_t v) {
+        return v0::Constant::create(ov::element::i64, {}, {v});
+    };
 
     // inp_pos is [1, 1, 1, n_planes * n_tokens]; the first n_tokens entries are the token positions.
-    auto pos_flat = std::make_shared<v0::Convert>(std::make_shared<v1::Reshape>(inp_pos, i64(-1), false),
-                                                  ov::element::i64);
+    auto pos_flat =
+        std::make_shared<v0::Convert>(std::make_shared<v1::Reshape>(inp_pos, i64(-1), false), ov::element::i64);
     auto last_pos_plus_one = [&](const ov::Output<ov::Node> & mask) -> ov::Output<ov::Node> {
-        auto n_tokens = std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(mask, ov::element::i64), i64(2),
-                                                     i64_scalar(0));
+        auto n_tokens =
+            std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(mask, ov::element::i64), i64(2), i64_scalar(0));
         auto query_pos = std::make_shared<v8::Slice>(pos_flat, i64(0), n_tokens, i64(1), i64(0));
         auto last = std::make_shared<v8::Gather>(query_pos, i64(-1), i64_scalar(0));
         return std::make_shared<v1::Add>(last, i64(1));
@@ -185,15 +189,15 @@ static bool rewrite_stateful_masks(const std::shared_ptr<ov::Model> & model) {
         swa_window->output(0).get_tensor().set_names({"swa_window"});
         model->add_parameters({swa_window});
         const auto uses = mask_swa->output(0).get_target_inputs();
-        auto n_tokens = std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(mask_swa, ov::element::i64),
-                                                     i64(2), i64_scalar(0));
+        auto n_tokens = std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(mask_swa, ov::element::i64), i64(2),
+                                                     i64_scalar(0));
         auto query_pos = std::make_shared<v8::Slice>(pos_flat, i64(0), n_tokens, i64(1), i64(0));
         auto total_len = std::make_shared<v0::Squeeze>(last_pos_plus_one(mask_swa));
         auto cached_pos = std::make_shared<v4::Range>(i64_scalar(0), total_len, i64_scalar(1), ov::element::i64);
-        auto query_col = std::make_shared<v1::Reshape>(
-            query_pos, v0::Constant::create(ov::element::i64, {2}, {-1, 1}), false);
-        auto cached_row = std::make_shared<v1::Reshape>(
-            cached_pos, v0::Constant::create(ov::element::i64, {2}, {1, -1}), false);
+        auto query_col =
+            std::make_shared<v1::Reshape>(query_pos, v0::Constant::create(ov::element::i64, {2}, {-1, 1}), false);
+        auto cached_row =
+            std::make_shared<v1::Reshape>(cached_pos, v0::Constant::create(ov::element::i64, {2}, {1, -1}), false);
         auto diff = std::make_shared<v1::Subtract>(query_col, cached_row);
         auto keep = std::make_shared<v1::LogicalAnd>(std::make_shared<v1::GreaterEqual>(diff, i64_scalar(0)),
                                                      std::make_shared<v1::Less>(diff, swa_window));
@@ -218,18 +222,19 @@ std::shared_ptr<ov::Model> ov_frontend_convert(const std::shared_ptr<GgmlOvDecod
     // Work around a GPU-plugin defect with rank-mismatched eltwise ops fused into `rms` (see the pass). Opt out with
     // GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN=1.
     if (ggml_openvino_is_gpu() && !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN")) {
-        frontend.add_extension(std::make_shared<ov::frontend::DecoderTransformationExtension>(
-            [](std::shared_ptr<ov::Model> model) {
+        frontend.add_extension(
+            std::make_shared<ov::frontend::DecoderTransformationExtension>([](std::shared_ptr<ov::Model> model) {
                 ov::pass::Manager manager;
-                manager.register_pass<ov::frontend::ggml::pass::AlignEltwiseOperandRanks>(/*match_power_rms_norm=*/true);
+                manager.register_pass<ov::frontend::ggml::pass::AlignEltwiseOperandRanks>(
+                    /*match_power_rms_norm=*/true);
                 return manager.run_passes(model);
             }));
     }
     // An f16 plugin overflows on blocks whose unscaled result is out of range (Granite's residual multiplier); apply the
     // scale before the MatMul instead of after it. Opt out with GGML_OPENVINO_DISABLE_SCALE_REORDER=1.
     if (ggml_openvino_scale_reorder_enabled()) {
-        frontend.add_extension(std::make_shared<ov::frontend::DecoderTransformationExtension>(
-            [](std::shared_ptr<ov::Model> model) {
+        frontend.add_extension(
+            std::make_shared<ov::frontend::DecoderTransformationExtension>([](std::shared_ptr<ov::Model> model) {
                 ov::pass::Manager manager;
                 manager.register_pass<ov::frontend::gguf::pass::PushScaleBeforeMatMul>();
                 return manager.run_passes(model);
@@ -243,7 +248,8 @@ std::shared_ptr<ov::Model> ov_frontend_convert(const std::shared_ptr<GgmlOvDecod
                 using namespace ov::op;
                 auto x = context.get_input(0);
                 auto one = v0::Constant::create(x.get_element_type(), ov::Shape{}, {1.0f});
-                auto exp_neg_abs = std::make_shared<v0::Exp>(std::make_shared<v0::Negative>(std::make_shared<v0::Abs>(x)));
+                auto exp_neg_abs =
+                    std::make_shared<v0::Exp>(std::make_shared<v0::Negative>(std::make_shared<v0::Abs>(x)));
                 auto log_term = std::make_shared<v0::Log>(std::make_shared<v1::Add>(one, exp_neg_abs));
                 return {std::make_shared<v1::Add>(std::make_shared<v0::Relu>(x), log_term)};
             }));
@@ -263,8 +269,8 @@ std::shared_ptr<ov::Model> ov_frontend_convert(const std::shared_ptr<GgmlOvDecod
             ov::frontend::gguf::pass::GGUFMakeStateful()));
         // Must run after GGUFMakeStateful, which creates the ReadValue/Assign pairs it rewrites.
         if (!ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT")) {
-            frontend.add_extension(
-                std::make_shared<ov::frontend::DecoderTransformationExtension>(ov::frontend::ggml::pass::KVStateSeqAxis()));
+            frontend.add_extension(std::make_shared<ov::frontend::DecoderTransformationExtension>(
+                ov::frontend::ggml::pass::KVStateSeqAxis()));
         }
         frontend.add_extension(std::make_shared<ov::frontend::DecoderTransformationExtension>(
             [](std::shared_ptr<ov::Model> model) { return rewrite_stateful_masks(model); }));
