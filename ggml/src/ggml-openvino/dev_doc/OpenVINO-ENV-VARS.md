@@ -165,6 +165,7 @@ These variables lower the RAM peak. They do not change the output. Commands: [Lo
 | `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` | all | String | `/var/tmp`, Windows: the temp directory | Directory for the `GGML_OPENVINO_COMPILE_MEM_SPILL` files. Use real storage, not tmpfs. |
 | `GGML_OPENVINO_MEMORY_OPTIMIZE` | all | Boolean | unset | Set the defaults of the other memory variables (see the notes). An explicit value wins. |
 | `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | auto | Create fewer weight nodes during compilation. See the notes. |
+| `GGML_OPENVINO_GPU_HOST_GET_ROWS` | GPU | Boolean | `0` | `1` leaves the lookup of a weight table in host memory, such as the token embeddings, to the CPU backend. See the notes. |
 | `GGML_OPENVINO_RELEASE_WEIGHTS` | GPU | Boolean | `1` | Release the weight buffers in RAM after compilation. `0` keeps them. See the notes. |
 | `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` | NPU | Integer | `2048` | Buffers of this size or larger do not use Level Zero host memory. See the notes. |
 
@@ -188,6 +189,7 @@ Notes:
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both in cache-only mode.
+- `GGML_OPENVINO_GPU_HOST_GET_ROWS`: llama.cpp keeps `token_embd.weight` in host memory mapped from the model file. By default its lookup runs in the OpenVINO graph, so the whole table is converted to INT8 and copied to the GPU. With `1` the CPU backend reads the rows from the model file, as other GPU backends do (Qwen2.5-7B Q4_K_M: RAM peak 7.4 -> 6.4 GiB, same decode speed). The output can differ slightly, as the rows are no longer requantized to INT8. Models that share this table with the output layer still copy it to the GPU for the output.
 - `GGML_OPENVINO_RELEASE_WEIGHTS`: the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file.
 - `GGML_OPENVINO_RELEASE_WEIGHTS` follows `GGML_OPENVINO_MEMORY_OPTIMIZE` when that is set. It is off with `-lm none` and in cache-only mode. Linux only.
 - `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` applies only with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`. Buffers of this size or larger then use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on.
