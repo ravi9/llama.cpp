@@ -1288,8 +1288,9 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
     const auto * type_traits = ggml_get_type_traits(tensor->type);
     const size_t src_row_bytes = ggml_row_size(tensor->type, ne0);
 
+    const bool is_u4_asym = requant_type == ExtraQuantType::Q4_1_64 || requant_type == ExtraQuantType::Q4_1_32;
     bool is_u4 = (requant_type == ExtraQuantType::Q4_0_C || requant_type == ExtraQuantType::Q4_0_128 ||
-                  requant_type == ExtraQuantType::Q4_0_64 || requant_type == ExtraQuantType::Q4_1_64);
+                  requant_type == ExtraQuantType::Q4_0_64 || requant_type == ExtraQuantType::Q4_0_32 || is_u4_asym);
 
     // Streaming dequant: instead of materializing the full n_elements F32 array (e.g. ~1 GB
     // for token_embd), dequantize a chunk of complete rows into a small scratch and
@@ -1301,9 +1302,8 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
     // path packs two weights per byte and ORs zp nibbles in pairs, but both are indexed by
     // an absolute block index and chunks are emitted in increasing order, so whole-row
     // chunks stay byte-aligned and the even-block write always precedes the odd-block OR.
-    // Q4_1_64 (asymmetric u4) has no chunked quantizer, so it always takes the full path.
-    const bool stream_requant = requant_type != ExtraQuantType::Q4_1_64 &&
-                                !(block_size > 0 && ne0 % block_size != 0);
+    // Q4_1_64/Q4_1_32 (asymmetric u4) have no chunked quantizer, so they always take the full path.
+    const bool stream_requant = !is_u4_asym && !(block_size > 0 && ne0 % block_size != 0);
 
     if (!stream_requant) {
         // Full materialization (original behavior): dequantize the whole tensor to F32,
@@ -1316,7 +1316,7 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
             result->set_friendly_name(tensor->name);
             return result;
         }
-        if (requant_type == ExtraQuantType::Q4_1_64) {
+        if (is_u4_asym) {
             quantize_q4_1_asym(weights_f32.data(), weights, scales, zp, n_elements, block_size);
         } else if (is_u4) {
             quantize_q4_0(weights_f32.data(), weights, scales, zp, n_elements, block_size);

@@ -371,7 +371,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 19 keeps 8-bit (Q5_0/Q5_1/Q8_0) MoE experts on GPU (were Q4_0_64).
     // Version 20 keeps an 8-bit token_embd/output on GPU (was Q8_0_C).
     // Version 21 sends Q8_0 MoE experts to Q4_1_64 on GPU.
-    h = fnv1a_u64(h, 21);
+    // Version 22 keeps Q4_K MoE experts on GPU and sends Q4_0/Q5_K/Q6_K ones to Q4_1_32, Q8_0 ones to Q4_0_32.
+    h = fnv1a_u64(h, 22);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

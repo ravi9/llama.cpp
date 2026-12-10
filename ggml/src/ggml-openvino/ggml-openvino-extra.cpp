@@ -1106,13 +1106,20 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
         return tensor->ne[0] % 64 == 0 ? type : ExtraQuantType::Q8_0_C;
     };
 
-    // TODO: temporary workaround for slow GPU-plugin GatherMatmul prefill above 16 tokens.
-    // Q4_1_64 experts let the plugin fuse the MoE into MOECompressed.
+    // MOECompressed takes one group size for all three projections: Q4_K experts keep their group of 32 and exact
+    // zero point, Q5_K/Q6_K/Q4_0 experts go to 4-bit asymmetric group 32 (group 64 cost accuracy on every MoE model).
     // Q8_0 experts too: kept at 8 bits, Nemotron-3 30B-A3B fills a 32 GB card and runs ~30% slower.
     if (ggml_openvino_is_gpu() && is_moe_expert(tensor) &&
         (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K || tensor->type == GGML_TYPE_Q6_K ||
-         ((tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q8_0) && tensor->ne[0] % 64 == 0))) {
-        return ExtraQuantType::Q4_1_64;
+         tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q8_0)) {
+        if (tensor->type == GGML_TYPE_Q4_K) {
+            return std::nullopt;
+        }
+        // Q8_0 is symmetric like the 8-bit experts beside it (Nemotron-3: Q5_0 up), and MOECompressed takes one has_zp
+        if (tensor->type == GGML_TYPE_Q8_0) {
+            return ExtraQuantType::Q4_0_32;
+        }
+        return ExtraQuantType::Q4_1_32;
     }
 
     if (tensor->type == GGML_TYPE_Q4_K) {
@@ -1229,9 +1236,19 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
             layout.weights_per_block = 64;
             layout.is_symmetric = false;
             break;
+        case ExtraQuantType::Q4_1_32:
+            layout.is_u4 = true;
+            layout.weights_per_block = 32;
+            layout.is_symmetric = false;
+            break;
         case ExtraQuantType::Q4_0_64:
             layout.is_u4 = true;
             layout.weights_per_block = 64;
+            layout.is_symmetric = true;
+            break;
+        case ExtraQuantType::Q4_0_32:
+            layout.is_u4 = true;
+            layout.weights_per_block = 32;
             layout.is_symmetric = true;
             break;
         case ExtraQuantType::Q4_0_C:

@@ -174,7 +174,7 @@ CPU and GPU:
 
 GPU:
 
-- `Q4_K`, `Q5_K` and `Q6_K` MoE expert tensors, and `Q4_0` and `Q8_0` ones whose row width is a multiple of 64, are converted to `Q4_1_64`. This lets the GPU plugin use its fused MoE op (`MOECompressed`), which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.
+- MoE expert tensors share a group of 32: `Q4_K` keeps its layout with an exact zero point, `Q4_0`, `Q5_K` and `Q6_K` are converted to `Q4_1_32` and `Q8_0` to the symmetric `Q4_0_32`. This lets the GPU plugin use its fused MoE op (`MOECompressed`), which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.
 
 NPU:
 
