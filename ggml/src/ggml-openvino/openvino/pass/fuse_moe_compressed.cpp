@@ -196,12 +196,13 @@ FuseMoeCompressed::FuseMoeCompressed() {
             return false;
         }
 
-        // The kernel only takes an integer zero point (moe_3gemm_swiglu_opt validate_impl).
+        // The kernel takes an integer or an exact f16 zero point (moe_3gemm_swiglu_opt validate_impl): native Q4_K
+        // experts carry f16, requantized ones u4
         if (gate.has_zp) {
-            static const std::set<ov::element::Type> int_zp_types = { ov::element::u4, ov::element::i4,
-                                                                     ov::element::u8, ov::element::i8 };
-            if (int_zp_types.count(gate.zp.get_element_type()) == 0 ||
-                int_zp_types.count(down.zp.get_element_type()) == 0) {
+            static const std::set<ov::element::Type> zp_types = { ov::element::u4, ov::element::i4, ov::element::u8,
+                                                                 ov::element::i8, ov::element::f16 };
+            if (zp_types.count(gate.zp.get_element_type()) == 0 || zp_types.count(up.zp.get_element_type()) == 0 ||
+                zp_types.count(down.zp.get_element_type()) == 0) {
                 return false;
             }
         }
