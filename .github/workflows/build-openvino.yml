@@ -58,6 +58,17 @@ jobs:
         id: checkout
         uses: actions/checkout@v6
 
+      - name: Install ccache
+        # ccache-action unpacks its ccache download with unzip, which the windows-2022 image no longer has; with ccache on PATH it skips the download
+        shell: pwsh
+        run: |
+          $name = "ccache-4.13.6-windows-x86_64"
+          $zip = "$env:RUNNER_TEMP\$name.zip"
+          Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v4.13.6/$name.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          if ((Get-FileHash "$env:RUNNER_TEMP\$name\ccache.exe" -Algorithm SHA256).Hash -ne "1f285645553e61463b000c6c440301724894b4ba0174dbef6b4818d54b54b68d") { throw "ccache checksum mismatch" }
+          "$env:RUNNER_TEMP\$name" | Out-File -FilePath $env:GITHUB_PATH -Append
+
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
         with:
