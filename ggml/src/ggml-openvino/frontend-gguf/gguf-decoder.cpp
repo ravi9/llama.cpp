@@ -42,6 +42,7 @@ ov::frontend::gguf::RopeConfig rope_config_from_params(const int32_t * params, b
         return config;
     }
     config.n_dims = params[1];
+    config.truncate = params[3] == 0;
     config.n_ctx_orig = params[4];
     memcpy(&config.freq_base, params + 5, sizeof(float));
     memcpy(&config.freq_scale, params + 6, sizeof(float));
@@ -73,6 +74,20 @@ bool GgmlOvGgufDecoder::is_full_single_slot_writeback(const ggml_tensor * node) 
     return node->view_src != nullptr && node->view_src->ne[1] == 1 && node->src[1] != nullptr &&
            node->src[1]->op == GGML_OP_VIEW && node->src[1]->view_src == node->view_src &&
            node->src[1]->view_offs == 0 && ggml_nbytes(node->src[1]) == ggml_nbytes(node->view_src);
+}
+
+// A CPY whose destination is its storage or a VIEW chain of it, and covers a contiguous range of it. The model output
+// is the storage, so the copy must update the storage, not only produce a value.
+bool GgmlOvGgufDecoder::is_plain_inplace_copy(const ggml_tensor * node) {
+    if (node->op != GGML_OP_CPY || node->view_src == nullptr || node->src[1] == nullptr || node->src[1] == node ||
+        node->view_src->type != node->type || !ggml_is_contiguous(node)) {
+        return false;
+    }
+    const ggml_tensor * dst = node->src[1];
+    while (dst != node->view_src && dst->op == GGML_OP_VIEW && dst->src[0] != nullptr) {
+        dst = dst->src[0];
+    }
+    return dst == node->view_src;
 }
 
 bool GgmlOvGgufDecoder::is_recurrent_state_reset(const ggml_tensor * node) {
@@ -143,6 +158,12 @@ ggml_tensor * GgmlOvGgufDecoder::node_input(ggml_tensor * node, int src_idx) con
     // (not a whole-storage VIEW of it) so the frontend rebinds the cache storage to the written value.
     if (src_idx == 1 && node->op == GGML_OP_CPY && is_full_single_slot_writeback(node)) {
         return node->view_src;
+    }
+    // A plain in-place copy is translated to the whole updated storage (op_case 11); a reader of the copy itself
+    // reads the copied value, which is its source when shape and type match.
+    if (m_naive && is_plain_inplace_copy(src) && src->src[0]->type == src->type &&
+        ggml_are_same_shape(src->src[0], src)) {
+        return src->src[0];
     }
     return src;
 }
@@ -266,6 +287,40 @@ void GgmlOvGgufDecoder::on_model_inputs_computed() {
         if (weight_node != nullptr) {
             m_model_input_nodes[weight_name] = weight_node;
         }
+    }
+}
+
+void GgmlOvGgufDecoder::on_model_outputs_computed() {
+    // The frontend does not write a SCALE or FILL back to its storage: the storage name still resolves to the input
+    // (or to nothing, for a view input). The node covers a contiguous range of the storage, so bind the node instead.
+    // Model graphs write their recurrent states through the update forms instead.
+    if (!m_naive) {
+        return;
+    }
+    std::map<const ggml_tensor *, ggml_tensor *> last_writer;
+    for (int i = 0; i < m_cgraph->n_nodes; i++) {
+        ggml_tensor * node = m_cgraph->nodes[i];
+        if (node->view_src != nullptr && is_inplace_op(node)) {
+            last_writer[node->view_src] = node;
+        }
+    }
+    for (auto it = m_model_outputs.begin(); it != m_model_outputs.end();) {
+        const auto writer = last_writer.find(it->second);
+        if (writer == last_writer.end()) {
+            ++it;
+            continue;
+        }
+        ggml_tensor * node = writer->second;
+        if ((node->op != GGML_OP_SCALE && node->op != GGML_OP_FILL) || is_recurrent_cache(node->view_src) ||
+            !ggml_is_contiguous(node) || ggml_nbytes(node) == 0) {
+            ++it;
+            continue;
+        }
+        m_model_output_names.erase(it->first);
+        it = m_model_outputs.erase(it);
+        const auto name = tensor_ov_name(node);
+        m_model_outputs[name] = node;
+        m_model_output_names.insert(name);
     }
 }
 
@@ -587,6 +642,12 @@ int GgmlOvGgufDecoder::compute_op_case(const ggml_tensor * node) const {
                 }
             }
         }
+        // op_case 11 (naive graphs): other contiguous copy into its storage, written as a flat update of the
+        // storage. Naive graphs have no runtime slot inputs, so a GDN state copy into a multi-slot cache (op_case 10)
+        // is one too.
+        if (m_naive && (op_case == 0 || op_case == 10) && is_plain_inplace_copy(node)) {
+            op_case = 11;
+        }
         break;
     }
     case GGML_OP_SCALE:
@@ -647,7 +708,8 @@ std::vector<std::string> GgmlOvGgufDecoder::get_input_names(int node_idx) const 
         }
     } else if (node->op == GGML_OP_GATED_DELTA_NET && is_runtime_input("chunk_valid_len")) {
         inputs.push_back("chunk_valid_len");
-    } else if (node->op == GGML_OP_CPY && info.node_op_case >= 4 && info.node_op_case <= 6) {
+    } else if (node->op == GGML_OP_CPY &&
+               ((info.node_op_case >= 4 && info.node_op_case <= 6) || info.node_op_case == 11)) {
         // Flat-buffer writes (conv_states_all, whisper KV): update the whole buffer from a runtime element offset.
         inputs[1] = tensor_ov_name(node->view_src);
         if (is_runtime_input("rs_slot_begin_" + info.node_name)) {
@@ -710,11 +772,14 @@ ov::Any GgmlOvGgufDecoder::get_attribute(const std::string & name) const {
             if (recurrent_copy) {
                 return int64_t{2};
             }
-            if (op_case >= 4 && op_case <= 8) {
+            if ((op_case >= 4 && op_case <= 8) || op_case == 11) {
                 return int64_t{3};
             }
         }
-        if (name == "destination_offset" && op_case >= 4 && op_case <= 6) {
+        if (name == "flat_destination" && op_case == 11) {
+            return true;
+        }
+        if (name == "destination_offset" && ((op_case >= 4 && op_case <= 6) || op_case == 11)) {
             return static_cast<int64_t>(node->view_offs / ggml_type_size(node->type));
         }
         if (name == "destination_offset" && (op_case == 7 || op_case == 8)) {
@@ -737,7 +802,7 @@ ov::Any GgmlOvGgufDecoder::get_attribute(const std::string & name) const {
             if (recurrent_copy && op_case <= 2) {
                 return std::vector<int64_t>{1, 1, -1, node->ne[0]};
             }
-            if (op_case >= 4 && op_case <= 8) {
+            if ((op_case >= 4 && op_case <= 8) || op_case == 11) {
                 return std::vector<int64_t>{1, 1, 1, -1};
             }
         }

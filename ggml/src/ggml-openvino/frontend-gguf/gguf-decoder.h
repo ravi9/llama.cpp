@@ -121,6 +121,8 @@ public:
     // A recurrent writeback that overwrites the whole single-slot cache.
     static bool is_full_single_slot_writeback(const ggml_tensor * node);
 
+    static bool is_plain_inplace_copy(const ggml_tensor * node);
+
 protected:
     std::string tensor_ov_name(const ggml_tensor * tensor) const override;
 
@@ -138,6 +140,9 @@ protected:
 
     // KV-cache read descriptors, the runtime inputs and the model input nodes.
     void on_model_inputs_computed() override;
+
+    // Naive graphs: moves the output of an in-place SCALE or FILL from its storage to the node itself.
+    void on_model_outputs_computed() override;
 
 private:
     // Per-node data of this frontend, parallel to m_node_info_list.

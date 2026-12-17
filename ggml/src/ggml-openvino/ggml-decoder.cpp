@@ -130,6 +130,7 @@ void GgmlOvDecoder::analyze() {
     compute_model_inputs();
     on_model_inputs_computed();
     compute_model_outputs();
+    on_model_outputs_computed();
     for (auto & info : m_node_info_list) {
         info.node_op_case = compute_op_case(info.node);
         info.node_op_type = node_op_type(info.node);

@@ -806,6 +806,9 @@ protected:
     // Called once the model inputs are known, before the outputs and the op cases are computed.
     virtual void on_model_inputs_computed() {}
 
+    // Called once the model outputs are known, before the op cases are computed.
+    virtual void on_model_outputs_computed() {}
+
     // True if a graph input of a dynamic graph takes the dynamic dimension that compute_node_dynamic_dims() tracks
     // for it. False leaves the inputs that get_graph_input_shape() does not shape explicitly static; the inputs of a
     // split graph, fed by other backends, follow the tracked dimension either way.

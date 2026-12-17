@@ -240,17 +240,26 @@ std::shared_ptr<ov::Model> ov_frontend_convert(const std::shared_ptr<GgmlOvDecod
                 return manager.run_passes(model);
             }));
     }
-    // Like the in-tree translator, softplus defaults to the overflow-safe relu(x) + log(1 + exp(-|x|)); the native
+    // Like the in-tree translator, softplus defaults to the overflow-safe relu(x) + log1p(exp(-|x|)); the native
     // SoftPlus of the frontend is used with GGML_OPENVINO_NATIVE_SOFTPLUS=1.
     if (!ggml_openvino_getenv_int("GGML_OPENVINO_NATIVE_SOFTPLUS")) {
         frontend.add_extension(std::make_shared<ov::frontend::ConversionExtension>(
             "GGML_UNARY_OP_SOFTPLUS", [](const ov::frontend::NodeContext & context) -> ov::OutputVector {
                 using namespace ov::op;
                 auto x = context.get_input(0);
-                auto one = v0::Constant::create(x.get_element_type(), ov::Shape{}, {1.0f});
-                auto exp_neg_abs =
-                    std::make_shared<v0::Exp>(std::make_shared<v0::Negative>(std::make_shared<v0::Abs>(x)));
-                auto log_term = std::make_shared<v0::Log>(std::make_shared<v1::Add>(one, exp_neg_abs));
+                auto c = [&](float v) {
+                    return v0::Constant::create(x.get_element_type(), ov::Shape{}, {v});
+                };
+                auto y = std::make_shared<v0::Exp>(std::make_shared<v0::Negative>(std::make_shared<v0::Abs>(x)));
+                // log1p(y) for y in (0, 1]. log(1 + y) loses a small y to rounding in 1 + y (all of it below x = -16
+                // in f32), so y < 0.01 takes the series y - y^2/2 + y^3/3 - y^4/4.
+                std::shared_ptr<ov::Node> series =
+                    std::make_shared<v1::Subtract>(c(1.0f / 3), std::make_shared<v1::Multiply>(y, c(0.25f)));
+                series = std::make_shared<v1::Subtract>(c(0.5f), std::make_shared<v1::Multiply>(y, series));
+                series = std::make_shared<v1::Subtract>(c(1.0f), std::make_shared<v1::Multiply>(y, series));
+                series = std::make_shared<v1::Multiply>(y, series);
+                auto direct = std::make_shared<v0::Log>(std::make_shared<v1::Add>(c(1.0f), y));
+                auto log_term = std::make_shared<v1::Select>(std::make_shared<v1::Less>(y, c(0.01f)), series, direct);
                 return {std::make_shared<v1::Add>(std::make_shared<v0::Relu>(x), log_term)};
             }));
     }

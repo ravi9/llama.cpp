@@ -1960,8 +1960,10 @@ bool ggml_openvino_supports_quantized_src(const ggml_tensor * op, int i) {
     // a 3-D expert weight table of MUL_MAT_ID
     const bool is_3d_moe_expert =
         op->op == GGML_OP_MUL_MAT_ID && i == 0 && (src->type == GGML_TYPE_MXFP4 || src->ne[3] == 1);
-    // one weight matrix per activation batch, e.g. MLA's per-head attn_k_b / attn_v_b (a batched MatMul)
-    const bool is_3d_batched_weight = op->op == GGML_OP_MUL_MAT && i == 0 && src->ne[3] == 1 &&
+    // one weight matrix per activation batch, e.g. MLA's per-head attn_k_b / attn_v_b (a batched MatMul). Not MXFP4:
+    // a 3-D MXFP4 tensor is stored in the packed layout that only MUL_MAT_ID reads.
+    const bool is_3d_batched_weight = op->op == GGML_OP_MUL_MAT && i == 0 && src->type != GGML_TYPE_MXFP4 &&
+                                      src->ne[3] == 1 &&
                                       op->src[1]->ne[2] == src->ne[2] && op->src[1]->ne[3] == 1;
     return is_3d_moe_expert || is_3d_batched_weight;
 }
