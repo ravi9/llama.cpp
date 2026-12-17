@@ -1072,6 +1072,14 @@ ov::element::Type GgmlOvLegacyDecoder::get_output_type(const int node_idx) const
     return get_ov_type(m_node_info_list[node_idx].node);
 }
 
+int GgmlOvLegacyDecoder::get_input_ggml_type(int node_idx, const std::string & name) const {
+    return m_node_info_list[node_idx].node_inputs.at(name)->type;
+}
+
+int GgmlOvLegacyDecoder::get_output_ggml_type(int node_idx) const {
+    return m_node_info_list[node_idx].node->type;
+}
+
 std::vector<size_t> GgmlOvLegacyDecoder::get_output_stride(int node_idx) const {
     auto * ggml_tensor = m_node_info_list[node_idx].node;
     return get_stride(ggml_tensor);

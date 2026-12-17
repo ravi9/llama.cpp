@@ -1,3 +1,5 @@
+#pragma once
+
 #include "ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
@@ -167,6 +169,8 @@ struct ov_static_variant {
     std::shared_ptr<ov::InferRequest> request;
     std::vector<std::string> input_names;
     std::vector<std::string> output_names;
+    // the decode graph of a MoE model with GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED
+    bool device_routed = false;
 };
 
 struct decoder_runtime_ctx {
@@ -226,7 +230,8 @@ struct ov_runtime_context {
     // injection graphs every round -- needs a slot per shape open at once; a single-entry cache
     // would evict and recompile all of them, every call, forever.
     std::list<graph_key> lru_keys;
-    static constexpr size_t max_cached_graphs = 8;
+    // -sm tensor gives each device 2 * n_layer + 1 graphs per token. 256 holds them for up to 127 layers.
+    static constexpr size_t max_cached_graphs = 256;
     size_t stateful_kv_size;
     std::map<std::string, std::string> kv_state_input_name_map;
     // compute-only copies of graphs that carry unselected ggml_build_forward_select() branches
@@ -324,7 +329,7 @@ int64_t get_inp_pos_n_tokens(struct ggml_cgraph * cgraph, const ggml_tensor * in
 
 bool get_is_prefill(struct ggml_cgraph * cgraph, const ggml_tensor * inp_pos);
 
-bool is_naive(struct ggml_cgraph * cgraph);
+bool is_naive(struct ggml_cgraph * cgraph, bool is_static);
 
 /**
  * @brief Heuristically checks whether the given computation graph is a split-model fragment.

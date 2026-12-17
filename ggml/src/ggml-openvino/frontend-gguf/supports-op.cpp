@@ -41,6 +41,23 @@ ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
         return {false, "op " + op_type + " is not supported"};
     }
 
+    // A q8_0 / q4_0 KV cache is read and written in the ggml block layout (i8 rows), which only the GGML frontend
+    // translates (SET_ROWS quantizes, the KV PERMUTE dequantizes). The cache lives in this backend's buffer, so no
+    // other backend can run the ops that touch it: stop with the reason instead of the scheduler's generic abort
+    // (the frontend would otherwise read the quantized bytes as i8 values).
+    if (op->op != GGML_OP_NONE) {
+        bool touches_quantized_kv = GgmlOvDecoder::is_quantized_kvcache(op);
+        for (int i = 0; i < GGML_MAX_SRC && op->src[i] != nullptr; i++) {
+            touches_quantized_kv = touches_quantized_kv || GgmlOvDecoder::is_quantized_kvcache(op->src[i]);
+        }
+        if (touches_quantized_kv) {
+            GGML_ABORT(
+                "ggml-openvino: the OpenVINO GGUF frontend does not support a quantized KV cache (-ctk / -ctv q8_0 or "
+                "q4_0), op %s. Use an f16 KV cache or build without GGML_OPENVINO_GGUF_FRONTEND",
+                ggml_op_name(op->op));
+        }
+    }
+
     // the frontend's GET_ROWS gathers only with ne[3] == 1; with ne[3] > 1 it outputs a larger tensor than ggml's, and
     // copying it out overruns the ggml buffer
     if (op->op == GGML_OP_GET_ROWS && op->ne[3] != 1) {

@@ -4,7 +4,7 @@ This file lists the developer `GGML_OPENVINO_*` variables. They are for debuggin
 
 - User variables and the rules for values: [docs/backend/OPENVINO.md](../../../../docs/backend/OPENVINO.md#configuration).
 - Commands that use these variables: [COOKBOOK.md](COOKBOOK.md).
-- Default column: a literal value in backticks, unset (no value), or auto (the description gives the rule).
+- Default column: the value that applies when the variable is not set. unset: no value applies; the description or the notes say what happens.
 
 Contents:
 
@@ -45,11 +45,12 @@ These variables write the graphs, the OpenVINO IR and the tensor values.
 Notes:
 
 - `GGML_OPENVINO_DUMP_CGRAPH` writes the graph before the backend filters it to the COMPUTE nodes. Each graph call overwrites `cgraph_ov.txt`.
-- `GGML_OPENVINO_DUMP_CGRAPH` also logs the replay fusion group counts: see [Testing and profiling](QWEN-MTP.md#testing-and-profiling).
+- `GGML_OPENVINO_DUMP_CGRAPH` also logs the replay fusion group counts (see [Testing and profiling](QWEN-MTP.md#testing-and-profiling)) and, on the GPU, the number of GDN groups that run as `PagedGatedDeltaNet` (`paged GDN: <n> groups`, INFO level).
 - How to read `cgraph_ov.txt`: [Reading graph dumps](README.md#reading-graph-dumps).
 - `GGML_OPENVINO_DUMP_IR` file names:
   - Dynamic path (CPU, GPU): `model_<timestamp>.xml`.
   - Static path (NPU, or `GGML_OPENVINO_FORCE_STATIC`): `model_prefill_<timestamp>.xml` and `model_decode_<timestamp>.xml`.
+  - The KV window graphs that one call builds (`GGML_OPENVINO_NPU_BLOB_PREBUILD`) share one timestamp, so each window overwrites the file of the previous one.
   - Small graphs of op tests: `IR_naive.xml`. Each graph overwrites it.
 
 ### Logs
@@ -107,14 +108,14 @@ These variables control how the backend binds the attention KV cache. Details: [
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
 | `GGML_OPENVINO_KV_SLICE` | all | Integer | `1` | Bind the KV cache, and size the KQ masks, at the attended length instead of the full context. `0`: off. |
-| `GGML_OPENVINO_ENABLE_KV_4D` | GPU | Boolean | auto | Bind the KV cache as `[1, ctx, n_heads_kv, head_size]` for in-place updates. See the notes. |
+| `GGML_OPENVINO_ENABLE_KV_4D` | GPU | Boolean | `1` with OpenVINO 2026.5 or later, else `0` | Bind the KV cache as `[1, ctx, n_heads_kv, head_size]` for in-place updates. See the notes. |
 | `GGML_OPENVINO_GPU_KV_ROUND_UP` | GPU | Boolean | `1` | Round the attended width up on dynamic stateless GPU. `0` uses the GGML mask width. |
 | `GGML_OPENVINO_NPU_BLOB_PREBUILD` | NPU | Boolean | `1` | One decode graph for each KV window. `0`: one decode graph for the whole context. See the notes. |
 
 Notes:
 
 - `GGML_OPENVINO_KV_SLICE`: `1` is on with KV window base 1024. `N` (a multiple of 256) is on with KV window base `N`. The base applies to the static NPU path; dynamic CPU and GPU graphs use the value only as on or off.
-- `GGML_OPENVINO_ENABLE_KV_4D`: auto is on with OpenVINO 2026.5 or later. `0` forces it off, a positive value forces it on. The cases that do not use it are in [4-D KV binding on the GPU](README.md#4-d-kv-binding-on-the-gpu).
+- `GGML_OPENVINO_ENABLE_KV_4D` unset: on with OpenVINO 2026.5 or later. `0` forces it off, a positive value forces it on. The cases that do not use it are in [4-D KV binding on the GPU](README.md#4-d-kv-binding-on-the-gpu).
 - `GGML_OPENVINO_NPU_BLOB_PREBUILD`: the backend builds the window graphs, or reads them from the compiled model cache, at the first call. The KV window base comes from `GGML_OPENVINO_KV_SLICE`.
 - Use the same `GGML_OPENVINO_NPU_BLOB_PREBUILD` value in the run that writes the compiled model cache and in the runs that read it.
 
@@ -147,32 +148,33 @@ These variables turn off or tune NPU-specific optimizations.
 |---|---|---|---|---|
 | `GGML_OPENVINO_GDN_Q_SCALE` | NPU | Float | `64` | Factor of the GDN q pre-scaling. `0` or a negative value turns it off. See the notes. |
 | `GGML_OPENVINO_NPU_FAST_MASK` | NPU | Boolean | `1` | Write the prefill attention mask into the input tensor, with no intermediate copy. See the notes. |
-| `GGML_OPENVINO_NPU_L0_HOST_TENSORS` | NPU | Boolean | `1` | Keep the KV cache and compute buffers in Level Zero host memory. See the notes. |
+| `GGML_OPENVINO_NPU_L0_HOST_TENSORS` | NPU | Boolean | `1` | Keep the buffers that the backend allocates (weights, KV cache, compute) in Level Zero host memory. See the notes. |
 
 Notes:
 
 - `GGML_OPENVINO_GDN_Q_SCALE`: the pre-scaling keeps the GDN output above the FP16 flush-to-zero floor of the NPU. Positive values below `64` are raised to `64`.
 - `GGML_OPENVINO_NPU_FAST_MASK` does not change the result.
-- `GGML_OPENVINO_NPU_L0_HOST_TENSORS`: the plugin reads Level Zero host memory without an extra copy. If the Level Zero allocation fails, the backend uses plain RAM, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on.
+- `GGML_OPENVINO_NPU_L0_HOST_TENSORS`: the plugin reads Level Zero host memory without an extra copy. If the Level Zero allocation fails, the backend uses plain RAM, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on. With `GGML_OPENVINO_RELEASE_WEIGHTS=1`, the weight buffers do not use Level Zero host memory.
 
 ## Memory optimization
 
-These variables lower the RAM peak. They do not change the output. Commands: [Lower memory use](COOKBOOK.md#lower-memory-use).
+These variables lower the RAM peak. They do not change the output, except `GGML_OPENVINO_GPU_HOST_GET_ROWS` (see the notes). Commands: [Lower memory use](COOKBOOK.md#lower-memory-use).
 
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
-| `GGML_OPENVINO_COMPILE_MEM_SPILL` | all | Float | auto | Back the buffers in RAM (weights, KV cache, compute) with files. See the notes. |
+| `GGML_OPENVINO_COMPILE_MEM_SPILL` | all | Float | `0`; `0.1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` (CPU, GPU) | Back the buffers in RAM (weights, KV cache, compute) with files. See the notes. |
 | `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` | all | String | `/var/tmp`, Windows: the temp directory | Directory for the `GGML_OPENVINO_COMPILE_MEM_SPILL` files. Use real storage, not tmpfs. |
 | `GGML_OPENVINO_MEMORY_OPTIMIZE` | all | Boolean | unset | Set the defaults of the other memory variables (see the notes). An explicit value wins. |
-| `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | auto | Create fewer weight nodes during compilation. See the notes. |
-| `GGML_OPENVINO_RELEASE_WEIGHTS` | GPU | Boolean | `1` | Release the weight buffers in RAM after compilation. `0` keeps them. See the notes. |
-| `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` | NPU | Integer | `2048` | Buffers of this size or larger do not use Level Zero host memory. See the notes. |
+| `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | `0`; `1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` | Create fewer weight nodes during compilation. See the notes. |
+| `GGML_OPENVINO_GPU_HOST_GET_ROWS` | GPU | Boolean | `0`; `1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` | `1` leaves the lookup of a weight table in host memory, such as the token embeddings, to the CPU backend. See the notes. |
+| `GGML_OPENVINO_RELEASE_WEIGHTS` | GPU, NPU | Boolean | `1` on GPU; on NPU `0`, `1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` | Release the weight buffers in RAM once the device has its own copy. `0` keeps them. See the notes. |
+| `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` | NPU | Integer | `2048` | With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, or on Windows with the spill on, buffers of this size or larger do not use Level Zero host memory. See the notes. |
 
 Notes:
 
-- `GGML_OPENVINO_MEMORY_OPTIMIZE=1` sets `GGML_OPENVINO_REDUCE_COMPILE_MEM=1`, `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` (CPU and GPU) and `GGML_OPENVINO_RELEASE_WEIGHTS=1` (GPU).
+- `GGML_OPENVINO_MEMORY_OPTIMIZE=1` sets `GGML_OPENVINO_REDUCE_COMPILE_MEM=1`, `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` (CPU and GPU), `GGML_OPENVINO_RELEASE_WEIGHTS=1` (GPU and NPU) and `GGML_OPENVINO_GPU_HOST_GET_ROWS=1` (GPU).
 - `GGML_OPENVINO_MEMORY_OPTIMIZE=0` also sets `GGML_OPENVINO_RELEASE_WEIGHTS=0`, so on the GPU the weights stay in RAM.
-- `GGML_OPENVINO_REDUCE_COMPILE_MEM` auto: the value of `GGML_OPENVINO_MEMORY_OPTIMIZE`, else `0`.
+- `GGML_OPENVINO_REDUCE_COMPILE_MEM` and `GGML_OPENVINO_GPU_HOST_GET_ROWS` unset: the value of `GGML_OPENVINO_MEMORY_OPTIMIZE`, else `0`.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` backs the buffers with files, so the kernel can drop their pages. Values:
   - `0`: off.
   - `1`: on, but the kernel drops the pages only when RAM runs out. The RAM peak does not change while RAM is free.
@@ -184,13 +186,17 @@ Notes:
 - `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` on tmpfs (`/tmp` on many systems): the backend warns and uses RAM.
 - NPU: only an explicit `GGML_OPENVINO_COMPILE_MEM_SPILL` value turns the spill on. The spill applies only to NPU buffers without Level Zero host memory:
   - With `GGML_OPENVINO_NPU_L0_HOST_TENSORS=0`: all buffers.
-  - With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`: buffers of at least `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB`.
+  - With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1` or, on Windows, always: buffers of at least `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB`. This is any buffer of that size: the weights, and also a large KV cache or compute buffer. Smaller buffers keep their Level Zero host memory.
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
+  - With `GGML_OPENVINO_RELEASE_WEIGHTS=1`: the weight buffers.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both in cache-only mode.
-- `GGML_OPENVINO_RELEASE_WEIGHTS`: the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file.
-- `GGML_OPENVINO_RELEASE_WEIGHTS` follows `GGML_OPENVINO_MEMORY_OPTIMIZE` when that is set. It is off with `-lm none` and in cache-only mode. Linux only.
-- `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` applies only with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`. Buffers of this size or larger then use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on.
+- `GGML_OPENVINO_GPU_HOST_GET_ROWS`: llama.cpp keeps `token_embd.weight` in host memory: mapped from the model file, or read into a host buffer with `-lm none`, `-lm mlock` or `-lm dio`. By default its lookup runs in the OpenVINO graph, so the whole table is converted to INT8 and copied to the GPU. With `1` the CPU backend reads the rows from host memory, as other GPU backends do. This lowers the RAM peak, and the decode speed stays the same. The output can differ slightly, as the rows are no longer requantized to INT8. Models that share this table with the output layer still copy it to the GPU for the output.
+  - The OpenVINO graph then reads the looked-up rows as an f32 input of row width x tokens, for example 18 MiB for the per-layer rows of gemma-4-E2B at 512 tokens. The backend copies host inputs of up to 4 MiB into its own USM host tensors, which the GPU plugin uses without a copy. A larger plain host input gets a device buffer in the GPU plugin, which copies the input into it on every call (`SyncInferRequest::prepare_input`). With the default limit, this copy made prefill slower, for example on gemma-3n-E2B. The backend therefore stages the looked-up rows at any size: one memcpy into a USM host tensor per call, and the prefill speed is that of the default.
+- `GGML_OPENVINO_RELEASE_WEIGHTS` (Linux and Windows): the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file. It is off when the model file is not memory-mapped (`-lm none`, `-lm mlock` or `-lm dio`) and in cache-only mode.
+- `GGML_OPENVINO_RELEASE_WEIGHTS` drops each weight as soon as the GPU plugin has uploaded it, so the RAM peak of the first compile is lower too. This needs OpenVINO 2026.5 (2026.5.0 or 2026.5.1), on Linux or Windows, checked when the backend is built. With other versions, the weights are released after compilation.
+- `GGML_OPENVINO_RELEASE_WEIGHTS` on the NPU: the weight buffers use plain memory instead of Level Zero host memory, and the backend releases them after each NPU compile. A prompt that reaches a new prefill KV window compiles it, and first writes the weights again from the model file, so that prompt takes longer. The backend ignores the variable when `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` is set; there, use `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`.
+- `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` has two roles. With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, buffers of this size or larger use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on. On Windows NPU with the spill on, buffers of this size or larger use the spill files. Both roles apply to any buffer of that size, also the KV cache and compute buffers: the backend does not know what a buffer holds when it allocates it. To keep a large KV cache in Level Zero host memory, set `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` above the KV cache size.
 
 ## Experimental options
 
@@ -201,15 +207,19 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_ENABLE_FALLBACK` | all | Boolean | `0` | Detect graphs split between OpenVINO and another backend, and translate them as partial graphs. |
 | `GGML_OPENVINO_KV_SCATTER_ELEMENTS` | all | Boolean | `0` | In stateless execution, write single KV rows with `ScatterElementsUpdate`, not `ScatterUpdate`. |
 | `GGML_OPENVINO_NATIVE_SOFTPLUS` | all | Boolean | `0` | Translate `SOFTPLUS` to the OpenVINO `SoftPlus` op. Default: `relu(x) + log1p(exp(-abs(x)))`. |
+| `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL` | GPU | Boolean | `0` | Load MXFP4 MoE experts as f4e2m1 weights and f32 scales and run them as `GatherMatmulCompressed`. See the notes. |
 | `GGML_OPENVINO_FORCE_STATIC` | CPU, GPU | Boolean | `0` | Run the NPU static-shape path on the CPU or the GPU. See the notes. |
 | `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK` | NPU | Integer | `16` | Tokens in one chunk when `GGML_OPENVINO_GDN_DECOMPOSE` is on. See the notes. |
 | `GGML_OPENVINO_GDN_NATIVE_STATE` | NPU | Boolean | `0` | Keep the `GATED_DELTA_NET` state in the layout of the OpenVINO op instead of the GGML layout. |
 | `GGML_OPENVINO_NPU_DECODE_UNFOLD` | NPU | Boolean | `0` | Set `NPUW_UNFOLD_IREQS=YES` on the decode graph only. |
+| `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` | NPU | Boolean | `0` | MoE models: the single-token decode graph selects the routed experts on the device. See the notes. |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND` | NPU | Boolean | `0` | Keep the ggml KV buffer non-resident and bind per-layer storage that grows with the rows in use. |
+
 Notes:
 
 - `GGML_OPENVINO_ENABLE_FALLBACK`: by default, the backend treats every graph as a complete model graph. Partial graphs do not use the compiled model cache.
 - `GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1` cannot be used with `GGML_OPENVINO_ENABLE_FALLBACK=1` or `GGML_OPENVINO_FORCE_STATIC=1`: the backend aborts.
+- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`: needs a GPU plugin that runs `GatherMatmulCompressed` with f4e2m1 weights ([openvinotoolkit/openvino#39555](https://github.com/openvinotoolkit/openvino/pull/39555)); without it the GPU graph fails to compile. Off, MXFP4 experts keep their 17-byte blocks and are decoded in the graph. Layout: [MXFP4 expert weights](README.md#mxfp4-expert-weights).
 - `GGML_OPENVINO_FORCE_STATIC`: use it to separate translation bugs from NPU plugin or driver problems.
 - `GGML_OPENVINO_FORCE_STATIC` also runs the NPU translation of MoE blocks. It computes every expert on the CPU or the GPU and is slow.
 - `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK`: a power of 2 from 2 to 128. Other values use `16`.
@@ -218,8 +228,10 @@ Notes:
 - With `GGML_OPENVINO_GDN_NATIVE_STATE`, saved states and `GGML_OPENVINO_DEBUG_NODE` dumps hold the OpenVINO layout. `test-backend-ops` fails with it.
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD`: an explicit `GGML_OPENVINO_NPUW_UNFOLD_IREQS` or `GGML_OPENVINO_NPU_CONFIG` value takes precedence.
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD` has no effect on graphs with a MoE block, which get `NPUW_UNFOLD_IREQS=NO`.
+- `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED`: the weights of the top-k experts are gathered by the router's indices before their dequantization (the scales on the expert axis), and only those experts are computed, as with the `DEVICE_ROUTED` MoE hint of the NPUW LLM pipeline. NPUW then isolates no experts: the decode graph gets `NPUW_ONLINE_PIPELINE=REP`, `NPUW_ONLINE_KEEP_BLOCK_SIZE=4` (the smallest repeating block that is kept: 4 layers, with the expert weights as function inputs read from the weights bank) and `NPUW_UNFOLD_IREQS=YES`. Prefill stays host-routed. The option is part of the key of the compiled model cache when set. Without it the decode graph computes all experts per token batch and NPUW routes them on the host. If the NPU compile of the decode graph fails, the error says so and names the option. On a 32 GB machine with an 18 GB NPU shared memory limit, a 35B model with group-128 weights runs out of NPU shared memory in this mode; `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` needs less.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND`: with it, a large `-c` costs memory only for the context that is reached. `llama-perplexity` fails with it.
 - The KV layout of `GGML_OPENVINO_NPU_KV_ON_DEMAND`: [KV windows on the NPU](README.md#kv-windows-on-the-npu).
+
 ## Deprecated: stateful execution
 
 The variable below applies only to stateful execution (`GGML_OPENVINO_STATEFUL_EXECUTION=1`), which is deprecated. See [Deprecated](../../../../docs/backend/OPENVINO.md#deprecated).
@@ -259,18 +271,18 @@ The backend sets the properties below for the NPU. `GGML_OPENVINO_NPU_CONFIG` ca
 | `NPUW_DQ_FULL` | Boolean | `NO` | `YES` | Apply the full dynamic quantization pipeline in the plugin. |
 | `NPU_COMPILER_DYNAMIC_QUANTIZATION` | Boolean | `YES` | `NO` | Dynamic quantization in the NPU compiler. |
 | `NPU_COMPILER_TYPE` | String | `DRIVER` | `PREFER_PLUGIN` | The NPU compiler: `DRIVER` (in the NPU driver), `PLUGIN` (in OpenVINO) or `PREFER_PLUGIN`. |
-| `NPUW_CACHE_DIR` | String | auto | empty | Directory for the compiled parts. Auto: the value of `GGML_OPENVINO_CACHE_DIR`, when set. |
+| `NPUW_CACHE_DIR` | String | the value of `GGML_OPENVINO_CACHE_DIR` | empty | Directory for the compiled parts. |
 
 Notes:
 
 - `NPU_COMPILER_TYPE=PREFER_PLUGIN` uses `PLUGIN` when it is available, `DRIVER` if not.
 - `NPU_COMPILER_TYPE`: models with `GATED_DELTA_NET` layers (Qwen3.5) compile with `PLUGIN` unless the user sets this property.
 - `GGML_OPENVINO_CACHE_DIR` sets only `NPUW_CACHE_DIR` on the NPU, and the backend keeps the default `CACHE_MODE`. With `CACHE_MODE=OPTIMIZE_SIZE`, the NPU plugin compiles the NPUW parts with weights separation, which fails for them.
-- With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: no `CACHE_DIR` and no `CACHE_MODE`, and `NPUW_WEIGHTS_BANK` names a bank of the model (`ggml-wl-model-<fingerprint>` or `ggml-wl-shared-<fingerprints>`). This overrides the same properties in `GGML_OPENVINO_NPU_CONFIG`.
+- With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: no `CACHE_DIR` and no `CACHE_MODE`, `ENABLE_WEIGHTLESS=YES` at compilation, and `NPUW_WEIGHTS_BANK` names a bank of the model (`ggml-wl-model-<fingerprint>` or `ggml-wl-shared-<fingerprints>`). This overrides the same properties in `GGML_OPENVINO_NPU_CONFIG`.
 - Graphs without a KV cache compile without NPUW: the backend removes `NPU_USE_NPUW` and the `NPUW_*` keys for them.
 - Compiled model cache on the NPU: see [NPU: gemma-4 E2B example](COOKBOOK.md#npu-gemma-4-e2b-example).
 
-Graphs with a MoE block (softmax router and SwiGLU experts, translated into the batched form that NPUW recognises) also get the properties below, and `NPUW_UNFOLD_IREQS=NO`. They make NPUW run only the routed experts, with the router on the host (the `HOST_ROUTED` mode of `NPUW_LLM_*_MOE_HINT`). `GGML_OPENVINO_NPU_CONFIG` can change them.
+Graphs with a MoE block (softmax router and SwiGLU experts, translated into the batched form that NPUW recognizes) also get the properties below, and `NPUW_UNFOLD_IREQS=NO`. They make NPUW run only the routed experts, with the router on the host (the `HOST_ROUTED` mode of `NPUW_LLM_*_MOE_HINT`). `GGML_OPENVINO_NPU_CONFIG` can change them. The decode graph with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1` is an exception: see its note in [Experimental options](#experimental-options).
 
 | Property | Type | Backend default | OpenVINO default | Description |
 |---|---|---|---|---|
@@ -289,13 +301,15 @@ Other properties for `GGML_OPENVINO_NPU_CONFIG`. The backend does not set them, 
 
 | Property | Type | Backend default | OpenVINO default | Description |
 |---|---|---|---|---|
-| `COMPILATION_NUM_THREADS` | Integer | unset | number of CPU cores | Threads of the NPU compiler. Fewer threads lower the RAM peak of a large model compile. |
+| `COMPILATION_NUM_THREADS` | Integer | unset | number of CPU cores | Threads of the NPU compiler. |
 | `LOG_LEVEL` | String | unset | `LOG_ERROR` | Log level of the NPU plugin, for example `LOG_INFO`. |
-| `NPUW_UNFOLD_IREQS` | Boolean | auto | `NO` | One infer request for each part, also for repeating blocks. |
+| `NPUW_LLM_GENERATE_HINT` | String | unset | `FAST_COMPILE` | Properties of the decode graph, as in the NPUW LLM pipeline. `BEST_PERF`: `NPUW_ONLINE_PIPELINE=NONE`. See the notes. |
+| `NPUW_UNFOLD_IREQS` | Boolean | `NO`, see the notes | `NO` | One infer request for each part, also for repeating blocks. |
 
 Notes:
 
-- `NPUW_UNFOLD_IREQS` auto: `NO` on graphs with a MoE block, `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, else unset. A value from `GGML_OPENVINO_NPU_CONFIG` wins.
+- `NPUW_LLM_GENERATE_HINT`: the backend removes it from the properties and sets the decode graph properties that it selects. The prefill graph does not change. A property that `GGML_OPENVINO_NPU_CONFIG` sets wins. The decode graph of a MoE model keeps its properties (`NPUW_ONLINE_PIPELINE=REP`). The backend takes `BEST_PERF` only and ignores other values with a warning. Without the hint, the decode graph keeps the backend properties. With `BEST_PERF`, the compilation of the decode graphs takes longer, more with a larger context.
+- `NPUW_UNFOLD_IREQS`: `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, and on the decode graph of a MoE model with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1`. `NO` on the other graphs. A value from `GGML_OPENVINO_NPU_CONFIG` wins.
 - All NPU properties: [OpenVINO NPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html).
 - `NPUW_*` options, with type and default: `src/plugins/intel_npu/src/al/include/intel_npu/config/npuw_option_defs.inc` in the OpenVINO source.
 - To list the properties of the installed plugin, use the OpenVINO `hello_query_device` sample: see [Profiling and debug dumps](COOKBOOK.md#profiling-and-debug-dumps).
@@ -316,8 +330,8 @@ Each of these variables sets one NPU property. They still work. `GGML_OPENVINO_N
 
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
-| `GGML_OPENVINO_COMPILATION_NUM_THREADS` | NPU | String | unset | Sets `COMPILATION_NUM_THREADS`. |
+| `GGML_OPENVINO_COMPILATION_NUM_THREADS` | NPU | String | number of CPU cores | Sets `COMPILATION_NUM_THREADS`. |
 | `GGML_OPENVINO_NPU_COMPILE_CONFIG` | NPU | String | unset | Sets `NPU_COMPILATION_MODE_PARAMS`. |
-| `GGML_OPENVINO_NPU_COMPILER_TYPE` | NPU | String | unset | Sets `NPU_COMPILER_TYPE`. |
-| `GGML_OPENVINO_NPUW_FUNCALL_FOR_ALL` | NPU | String | unset | Sets `NPUW_FUNCALL_FOR_ALL`. |
-| `GGML_OPENVINO_NPUW_UNFOLD_IREQS` | NPU | String | unset | Sets `NPUW_UNFOLD_IREQS`. |
+| `GGML_OPENVINO_NPU_COMPILER_TYPE` | NPU | String | `DRIVER`, `PLUGIN` for `GATED_DELTA_NET` models | Sets `NPU_COMPILER_TYPE`. |
+| `GGML_OPENVINO_NPUW_FUNCALL_FOR_ALL` | NPU | String | `YES` | Sets `NPUW_FUNCALL_FOR_ALL`. |
+| `GGML_OPENVINO_NPUW_UNFOLD_IREQS` | NPU | String | `NO`, see [NPU plugin properties](#npu-plugin-properties) | Sets `NPUW_UNFOLD_IREQS`. |

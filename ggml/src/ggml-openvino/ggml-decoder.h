@@ -550,7 +550,9 @@ public:
     }
 
     static bool is_inp_mask(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return op->op == GGML_OP_CPY || (op->op == GGML_OP_FLASH_ATTN_EXT && tensor == op->src[3]) ||
+        // a CPY of a quantized KV cache is the K shift (llama_kv_cache::build_rope_shift)
+        return (op->op == GGML_OP_CPY && !is_quantized_kvcache(tensor)) ||
+               (op->op == GGML_OP_FLASH_ATTN_EXT && tensor == op->src[3]) ||
                (op->op == GGML_OP_SOFT_MAX && tensor == op->src[1]);
     }
 
@@ -652,6 +654,18 @@ public:
                node->src[0]->op == GGML_OP_RESHAPE && is_sampling_view(node->src[0]->src[0]);
     }
 
+
+    // A q8_0 or q4_0 KV cache, a view or reshape of it, or a SET_ROWS or CPY (K shift) into it. OpenVINO sees its bytes in the ggml block layout, i8 [.., row bytes]; SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones.
+    static bool is_quantized_kvcache(const ggml_tensor * tensor) {
+        if (tensor == nullptr || (tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q4_0) ||
+            (tensor->op != GGML_OP_NONE && tensor->op != GGML_OP_VIEW && tensor->op != GGML_OP_RESHAPE &&
+             tensor->op != GGML_OP_SET_ROWS && tensor->op != GGML_OP_CPY)) {
+            return false;
+        }
+        const ggml_tensor * base = tensor->view_src != nullptr ? tensor->view_src : tensor;
+        return base->type == tensor->type &&
+               (strncmp(base->name, "cache_k_l", 9) == 0 || strncmp(base->name, "cache_v_l", 9) == 0);
+    }
 
     static bool is_kvcache(const ggml_tensor * tensor, const ggml_tensor * op) {
         if (tensor == nullptr || is_recurrent_cache(tensor)) {

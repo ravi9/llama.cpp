@@ -3,11 +3,14 @@
 // app around it last.
 import { activateMcp } from '../helpers/mcp';
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { MODELS_MANAGER_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
+
+// the models manager is off for now, so its setting shows no Models row
+const MODELS = MODELS_MANAGER_ENABLED ? ['Models'] : [];
 
 function labels(container: HTMLElement): string[] {
 	return [...container.querySelectorAll<HTMLElement>('[data-slot="button"]')].map(
@@ -21,6 +24,8 @@ describe('sidebar actions', () => {
 
 	beforeEach(async () => {
 		await page.viewport(1280, 900);
+		// MCP is off by default
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
 	afterEach(() => {
@@ -33,7 +38,7 @@ describe('sidebar actions', () => {
 		const screen = render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', 'Models', 'MCP', 'Settings'])
+			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'MCP', 'Settings'])
 		);
 	});
 
@@ -54,7 +59,7 @@ describe('sidebar actions', () => {
 		const screen = render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', 'Models', 'Settings'])
+			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'Settings'])
 		);
 	});
 });

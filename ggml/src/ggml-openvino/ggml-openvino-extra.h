@@ -129,6 +129,8 @@ std::string ggml_openvino_config_overrides_in_use();
 // switch; the fine-grained env vars still override it when explicitly set.
 bool ggml_openvino_reduce_compile_mem_enabled();
 bool ggml_openvino_release_weights_enabled();
+bool ggml_openvino_gpu_host_get_rows_enabled();
+bool ggml_openvino_npu_release_weights_enabled();
 
 // Check if running on NPU
 bool ggml_openvino_is_npu();
@@ -161,6 +163,8 @@ bool ggml_openvino_npu_fast_mask_enabled();
 
 // NPU-only performance toggles (defaults vary). Centralized here so each env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
 bool ggml_openvino_npu_hfa_prefill_enabled();
+// the single-token decode graph selects the routed experts on the device (opt-in); prefill stays host-routed
+bool ggml_openvino_npu_moe_device_routed_enabled();
 bool ggml_openvino_npu_decode_unfold_enabled();
 // Static path (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): prefill only the KV-writing part of the model
 // and compute the logits with one decode step. Pays off for models whose tail layers share earlier layers' KV
@@ -243,6 +247,9 @@ bool ggml_openvino_manual_gqa_enabled();
 // Bind the stateless GPU KV cache in the 4-D in-place layout (see GgmlOvDecoder::is_kvcache_4d)
 bool ggml_openvino_kv_4d_enabled();
 
+// Load MXFP4 MoE experts as f4e2m1 weight and f32 scale planes for GatherMatmulCompressed, instead of raw blocks
+bool ggml_openvino_mxfp4_gather_matmul_enabled();
+
 // GDN q pre-scale for eligible graphs on the NPU static path. On by default;
 // GGML_OPENVINO_GDN_Q_SCALE=0 (or a negative or non-numeric value) turns it off.
 bool ggml_openvino_gdn_prescale_enabled();
@@ -286,12 +293,14 @@ int ggml_openvino_gdn_decompose_chunk();
 // Largest single memory object the device can allocate, SIZE_MAX when there is no known limit
 size_t ggml_openvino_max_alloc_size(const std::string & device);
 
-// Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS, GPU only).
+// Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS, GPU and NPU).
 // release: madvise(MADV_DONTNEED) the buffers whose weights all came from the model file, dropping their RSS.
 // restore: write the released buffers again from the model file; false (logged) if the file cannot be read.
+// keep: restore, and release nothing from then on (the weights are read at run time).
 void ggml_openvino_unregister_weight_buffer(const void * data);
 void ggml_openvino_release_weight_buffers();
 bool ggml_openvino_restore_weight_buffers();
+void ggml_openvino_keep_weight_buffers();
 
 // With a GGML_OPENVINO_COMPILE_MEM_SPILL fraction, the limiters trim the spilled weights while the model loads, and while a scope is alive and for 10 s after; otherwise they sleep.
 // Hold one around compile_model (it reads the weights back) and around rewriting released weights.
@@ -315,6 +324,12 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
 // Always true for MoE expert weights (llama.cpp's *_exps / *_chexps tensors). Other weights need
 // GGML_OPENVINO_EXACT_ZERO_POINT.
 bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor);
+
+// True if a dense asymmetric weight keeps the rounded integer zero point, which the fast compressed MatMul of the GPU plugin needs, and MUL_MAT adds back the rounding error. GPU only, opt-in with GGML_OPENVINO_ZP_CORRECTION=1.
+bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor);
+
+// rt_info key on the weight node: the node of the zero-point rounding error of each [row, group] (ggml-quants.cpp)
+constexpr const char * GGML_OV_ZP_CORRECTION = "ggml_ov_zp_correction";
 
 // =====================================================
 // OpenVINO Tensor Extra Types
@@ -407,6 +422,9 @@ bool ggml_openvino_buffer_is_remote(const ggml_tensor * tensor);
 // Register an extra with the tensor's OpenVINO buffer context for proper lifetime management.
 // This sets tensor->extra and tracks the extra in the buffer context for cleanup.
 void ggml_openvino_buffer_register_extra(ggml_tensor * tensor, ggml_openvino_extra_base * extra);
+
+// Tell the weight release that a weight was processed in place after its upload
+void ggml_openvino_note_weight_repacked(const ggml_tensor * tensor, bool use_bias);
 
 // =====================================================
 // OpenVINO Backend Context and Interface

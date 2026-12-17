@@ -101,6 +101,10 @@ public:
 
     ov::element::Type get_output_type(int node_idx) const override;
 
+    int get_input_ggml_type(int node_idx, const std::string & name) const override;
+
+    int get_output_ggml_type(int node_idx) const override;
+
     std::vector<size_t> get_output_stride(int node_idx) const override;
 
     int32_t * get_input_op_params(int node_idx, const std::string & name) const override;
