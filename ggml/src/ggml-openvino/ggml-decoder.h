@@ -204,7 +204,7 @@ bool match_moe_block(const ggml_tensor * sum_add, moe_block & block);
 
 // Frontend-independent analysis of a ggml graph for OpenVINO: graph inputs and outputs, model and compute
 // parameters, KV and recurrent cache detection, dynamic dimensions, weight nodes. It implements no OpenVINO frontend
-// interface; one adapter per frontend derives from it (frontend-ggml/ for the in-tree translator, frontend-gguf/ for
+// interface; one adapter per frontend derives from it (openvino/ for the in-tree translator, frontend-gguf/ for
 // the OpenVINO GGUF frontend) and answers that frontend's decoder interface from this analysis. Decoders are created
 // with ov_frontend_make_decoder() (frontend.h), which also runs initialize().
 class GgmlOvDecoder {

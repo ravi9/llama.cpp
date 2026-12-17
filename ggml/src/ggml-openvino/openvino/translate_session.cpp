@@ -2,8 +2,8 @@
 
 #include "ggml-impl.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
-#include "ggml-openvino/frontend-ggml/node_context.h"
-#include "ggml-openvino/frontend-ggml/utils.h"
+#include "ggml-openvino/openvino/node_context.h"
+#include "ggml-openvino/openvino/utils.h"
 #include "input_model.h"
 #include "paged_gdn_fusion.h"
 #include "recurrent_replay_fusion.h"

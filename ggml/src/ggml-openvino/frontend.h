@@ -2,7 +2,7 @@
 
 // The seam between the frontend-independent backend (buffers, graph analysis, compilation, caching, inference) and the
 // OpenVINO frontend that converts a ggml graph into an ov::Model. Exactly one implementation is compiled in:
-//   frontend-ggml/  the in-tree GGML-to-OpenVINO translator (default)
+//   openvino/       the in-tree GGML-to-OpenVINO translator (default)
 //   frontend-gguf/  the OpenVINO GGUF frontend, openvino::frontend::gguf (GGML_OPENVINO_GGUF_FRONTEND=ON)
 
 #include <cstdint>

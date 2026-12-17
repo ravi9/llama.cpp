@@ -268,7 +268,7 @@ bool ggml_openvino_npu_is_4000();
 bool ggml_openvino_gdn_decompose_enabled();
 
 // On GPU, a plain GATED_DELTA_NET on recurrent cache cells runs as a PagedGatedDeltaNet that updates the cache in place
-// (frontend-ggml/paged_gdn_fusion.cpp). Default: on when the GPU plugin supports the op. GGML_OPENVINO_DISABLE_PAGED_GDN=1
+// (openvino/paged_gdn_fusion.cpp). Default: on when the GPU plugin supports the op. GGML_OPENVINO_DISABLE_PAGED_GDN=1
 // turns it off.
 bool ggml_openvino_paged_gdn_enabled();
 

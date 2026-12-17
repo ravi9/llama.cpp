@@ -2,9 +2,9 @@
 
 With `-DGGML_OPENVINO_GGUF_FRONTEND=ON`, the `ggml-openvino` backend converts ggml graphs with the OpenVINO GGUF
 frontend (`openvino::frontend::gguf`), which owns the op translations, instead of the in-tree translator in
-[`../frontend-ggml/`](../frontend-ggml). Everything else is the same backend: buffers, quantization, graph analysis
+[`../openvino/`](../openvino). Everything else is the same backend: buffers, quantization, graph analysis
 (`GgmlOvDecoder` in [`../ggml-decoder.h`](../ggml-decoder.h)), compilation, the compiled model cache and inference are
-shared, and only this directory is compiled in place of `frontend-ggml/` (see [`../frontend.h`](../frontend.h)).
+shared, and only this directory is compiled in place of the translator sources in `openvino/` (`openvino/*.cpp`, `openvino/op/*.cpp`) (see [`../frontend.h`](../frontend.h)).
 
 | File | Contents |
 | --- | --- |
