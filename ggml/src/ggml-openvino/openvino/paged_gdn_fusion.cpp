@@ -3,7 +3,7 @@
 #include "../ggml-openvino-extra.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
-#include "op/paged_gated_delta_net.hpp"
+#include "ggml-openvino/openvino/op/paged_gated_delta_net.hpp"
 #include "op_table.h"
 #include "utils.h"
 
@@ -56,7 +56,7 @@ bool add_bank_reader(PagedGdnGroup & group, const ggml_cgraph * graph, int j) {
 
 bool paged_gdn_enabled(const GgmlOvDecoder & decoder) {
     return !decoder.m_naive && !decoder.is_static() && !decoder.is_stateful() && !decoder.is_splited_model() &&
-           ggml_openvino_paged_gdn_enabled() && !decoder.get_model_extra_inputs().count("rs_replay_rows");
+           ggml_openvino_paged_gdn_enabled() && !decoder.get_model_extra_input_infos().count("rs_replay_rows");
 }
 
 std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph) {

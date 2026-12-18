@@ -1,7 +1,7 @@
 #include "../node_context.h"
 #include "../op_table.h"
 #include "../utils.h"
-#include "gather_matmul.hpp"
+#include "ggml-openvino/openvino/op/gather_matmul.hpp"
 #include "ggml-openvino/ggml-openvino-extra.h"
 
 #include <cstdint>

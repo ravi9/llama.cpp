@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../ggml-decoder.h"
+
 #include <cstdint>
 #include <map>
 #include <openvino/core/node.hpp>
@@ -13,22 +15,9 @@ namespace ov {
 namespace frontend {
 namespace ggml {
 
-struct ModelInputInfo {
-    element::Type type;
-    PartialShape shape;
-};
-
-struct ModelExtraInputInfo {
-    element::Type type;
-    Shape shape;
-    int64_t value;
-    bool is_parameter;
-    // when set, the value is read from dimension shape_axis of this model input instead of a Parameter
-    std::string shape_source;
-    int64_t shape_axis = -1;
-    // Optional model shape for runtime controls whose allocation changes per compute.
-    PartialShape parameter_shape = PartialShape::dynamic();
-};
+// Model input descriptions are shared with the frontend-independent graph analysis (../ggml-decoder.h).
+using ::ModelExtraInputInfo;
+using ::ModelInputInfo;
 
 class GgmlDecoder : public DecoderBase {
 public:

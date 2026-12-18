@@ -1,4 +1,5 @@
 #pragma once
+#include "../frontend.h"
 #include "../ggml-decoder.h"
 #include "node_context.h"
 
@@ -7,7 +8,7 @@
 
 namespace ov::frontend::ggml {
 // Assign variables with this prefix opt a caller-owned remote bank into writable-input fusion.
-inline constexpr std::string_view replay_cache_state_prefix = "__ggml_replay_cache_";
+inline constexpr std::string_view replay_cache_state_prefix = ov_frontend_replay_cache_state_prefix;
 
 class RecurrentReplayFusion {
 public:
