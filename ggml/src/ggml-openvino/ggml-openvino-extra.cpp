@@ -158,6 +158,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_GDN_DECOMPOSE_CHUNK", env_type::INT},
     {"GGML_OPENVINO_GDN_Q_SCALE", env_type::FLOAT},
     // Switches
+    {"GGML_OPENVINO_STANDALONE_REPLAY", env_type::BOOL},
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY", env_type::BOOL},
     {"GGML_OPENVINO_NPU_BLOB_PREBUILD", env_type::BOOL},
     {"GGML_OPENVINO_NPU_KV_ON_DEMAND", env_type::BOOL},
@@ -172,7 +173,6 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_FORCE_STATIC", env_type::BOOL},
     {"GGML_OPENVINO_PRINT_CGRAPH_TENSOR_ADDRESS", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_CACHE", env_type::BOOL},
-    {"GGML_OPENVINO_DISABLE_FUSED_RECURRENCE", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_PAGED_GDN", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_KV_4D", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL", env_type::BOOL},

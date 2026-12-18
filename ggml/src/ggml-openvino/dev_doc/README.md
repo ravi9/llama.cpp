@@ -7,7 +7,7 @@ This page covers the internals of the OpenVINO backend on CPU, GPU and NPU. It i
 | [docs/backend/OPENVINO.md](../../../../docs/backend/OPENVINO.md) | Quick start, devices, precisions, validated models, user variables, known limitations |
 | [COOKBOOK.md](COOKBOOK.md) | Commands and scripts for each task: build, Docker, devices, cache, memory, MoE, speculative decoding, profiling |
 | [OpenVINO-ENV-VARS.md](OpenVINO-ENV-VARS.md) | Developer variables: debug output, optimization switches, experimental options, memory, plugin properties |
-| [QWEN-MTP.md](QWEN-MTP.md) | Qwen MTP and recurrent replay: buffer ownership, replay graph contract, GPU replay fusion, multi-slot draft sampling |
+| [QWEN-MTP.md](QWEN-MTP.md) | Qwen MTP and recurrent replay: buffer ownership, compact cache transport, paired GDN replay, multi-slot draft sampling |
 
 Contents:
 
@@ -124,11 +124,12 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `openvino/decoder.h` | `GgmlDecoder`: the decoder interface that the translators read; `GgmlOvDecoder` implements it |
 | `openvino/node_context.h` | `NodeContext`: inputs, outputs and op parameters of one node, for a translator |
 | `openvino/op_table.cpp` | `get_supported_ops()`: GGML op name to translator |
-| `openvino/translate_session.cpp` | `translate_graph()`: model construction, sampling aliases, replay `Assign` sinks; `apply_transformations()` |
-| `openvino/recurrent_replay_fusion.cpp` | `RecurrentReplayFusion`: GGML replay group recognition and standard-op replay translation |
-| `openvino/paged_gdn_fusion.cpp` | `PagedGdnFusion`: plain GDN on `PagedGatedDeltaNet`; `prepare_paged_gdn_banks()`: bank resets and row moves before the inference |
+| `openvino/translate_session.cpp` | Model construction, sampling aliases, and selection of compact cache Results |
+| `openvino/recurrent_replay_fusion.cpp` | GGML replay group recognition and active-row graph translation |
+| `openvino/recurrent_state_rows.cpp` | Active-row translation for ordinary convolution history and GDN state |
+| `openvino/paged_gdn_fusion.cpp` | Plain GDN on `PagedGatedDeltaNet` with direct state-table writes |
 | `openvino/utils.cpp` | Helpers for the translators: view inputs, KQ masks, RoPE sin/cos, compressed row gather |
-| `openvino/op/` | One translator for each GGML op. `recurrent_replay_graph.hpp` emits the replay pattern. |
+| `openvino/op/` | GGML op translators. `recurrent_replay_graph.hpp` builds the standalone and standard replay computation. |
 | `openvino/pass/` | OpenVINO graph passes, for example `keep_cache_results.cpp` for the KV-only prefill |
 | `openvino/pass_registry/pipeline.h` | Pass pipeline order: common passes, device passes, execution passes |
 | `openvino/pass_registry/common.cpp` | Passes for every device, and the execution passes (stateful KV, static shapes) |
@@ -149,15 +150,7 @@ Local copies of internal OpenVINO declarations. The linked OpenVINO runtime prov
 | `openvino/pass/mark_decompression_convert_constant_folding.h` | `<tf>/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp` |
 | `openvino/rt_info/weightless_caching_attributes.hpp` | `src/core/dev_api/openvino/core/rt_info/weightless_caching_attributes.hpp` |
 
-OpenVINO counterparts of backend code:
-
-| OpenVINO part | Content |
-|---|---|
-| The GPU plugin pass for replay fusion | Structural matching, writable-input validation, source staging; needs a matching GPU plugin build |
-| `RecurrentConvCacheReplayUpdate`, `RecurrentGatedDeltaNetReplayUpdate` | Internal GPU ops of that pass; computation in the `recurrent_cache_replay` kernels |
-| OpenVINO copy of `recurrent_replay_graph.hpp` | Reference replay graph of the GPU plugin pass; keep it in sync with `openvino/op/recurrent_replay_graph.hpp` |
-
-Details: [GPU replay fusion](QWEN-MTP.md#gpu-replay-fusion).
+The backend uses two six-input `GatedDeltaNet` nodes for replay when supported by the runtime. The Intel GPU plugin can fuse them into one kernel. [Paired GDN replay](QWEN-MTP.md#paired-gdn-replay)
 
 ## Weight layouts
 
@@ -236,6 +229,7 @@ Without it, and on the CPU and the NPU, the backend keeps the raw 17-byte blocks
 - The backend writes the blob and the manifest to temporary files, then renames the blob first and the manifest last. So an interrupted export is not a cache hit.
 - Changing only the dynamic token or KV sizes does not require a new entry.
 - Exception: a model with one KV head whose first graph has one token. That graph gets its own entry, and a longer prompt converts it again.
+- Per-key gates in Gated Delta Net (GDN) have partial support. Kimi Linear uses these gates, and dynamic batching is not fully enabled. When the OpenVINO device lacks native per-key gate support, the reference `Loop` supports one state snapshot in the GGML layout and fixes `B` (the active sequence count) during graph conversion. A different `B` needs a separate compiled graph and triggers recompilation on a cache miss.
 - MTP draft graphs: a change of the active slot subset reuses the same compiled draft model. See [Compiled models and the cache](QWEN-MTP.md#compiled-models-and-the-cache).
 
 ### Cache key

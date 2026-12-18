@@ -5,6 +5,7 @@
 #include "ggml-openvino-extra.h"
 #include "ggml-openvino.h"
 #include "model-cache.h"
+#include "openvino/paged_gdn_fusion.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -180,7 +181,8 @@ struct decoder_runtime_ctx {
     std::shared_ptr<GgmlOvDecoder> ptr;
     // key of ptr's model in ov_compiled_model_cache, to drop it when the graph is converted again
     std::string shared_key;
-    std::vector<std::pair<std::string, ov::VariableState>> replay_writebacks;
+    ov::frontend::ggml::PagedGdnBanks paged_gdn_banks;
+    bool replay_state_alias_supported = false;
 
     // Static path: the compiled models of this graph with their requests (ov_graph_compute_static).
     std::map<ov_static_variant_key, ov_static_variant> variants;
@@ -202,6 +204,7 @@ struct ov_compiled_graph {
     ov::CompiledModel decode;
     std::vector<std::string> input_names;
     std::vector<std::string> output_names;
+    bool replay_state_alias_supported = false;
 };
 
 // Only compilation and cache publication use this mutex. Requests, decoders and
