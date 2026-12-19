@@ -186,7 +186,7 @@ Notes:
 - `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` on tmpfs (`/tmp` on many systems): the backend warns and uses RAM.
 - NPU: only an explicit `GGML_OPENVINO_COMPILE_MEM_SPILL` value turns the spill on. The spill applies only to NPU buffers without Level Zero host memory:
   - With `GGML_OPENVINO_NPU_L0_HOST_TENSORS=0`: all buffers.
-  - With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1` or, on Windows, always: buffers of at least `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB`. This is any buffer of that size: the weights, and also a large KV cache or compute buffer. Smaller buffers keep their Level Zero host memory.
+  - With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1` or, on Windows, always: the weight buffers of at least `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB`. Other buffers of that size, such as a large KV cache or compute buffer, use demand-zero memory. Smaller buffers keep their Level Zero host memory.
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
   - With `GGML_OPENVINO_RELEASE_WEIGHTS=1`: the weight buffers.
@@ -196,7 +196,8 @@ Notes:
 - `GGML_OPENVINO_RELEASE_WEIGHTS` (Linux and Windows): the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file. It is off when the model file is not memory-mapped (`-lm none`, `-lm mlock` or `-lm dio`) and in cache-only mode.
 - `GGML_OPENVINO_RELEASE_WEIGHTS` drops each weight as soon as the GPU plugin has uploaded it, so the RAM peak of the first compile is lower too. This needs OpenVINO 2026.5 (2026.5.0 or 2026.5.1), on Linux or Windows, checked when the backend is built. With other versions, the weights are released after compilation.
 - `GGML_OPENVINO_RELEASE_WEIGHTS` on the NPU: the weight buffers use plain memory instead of Level Zero host memory, and the backend releases them after each NPU compile. A prompt that reaches a new prefill KV window compiles it, and first writes the weights again from the model file, so that prompt takes longer. The backend ignores the variable when `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` is set; there, use `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`.
-- `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` has two roles. With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, buffers of this size or larger use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on. On Windows NPU with the spill on, buffers of this size or larger use the spill files. Both roles apply to any buffer of that size, also the KV cache and compute buffers: the backend does not know what a buffer holds when it allocates it. To keep a large KV cache in Level Zero host memory, set `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` above the KV cache size.
+- `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` applies with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, and on Windows NPU with the spill on. Buffers of this size or larger use demand-zero memory instead of Level Zero host memory, and a weight buffer moves to the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on. This applies to any buffer of that size, also the KV cache and compute buffers: the backend does not know what a buffer holds when it allocates it. To keep a large KV cache in Level Zero host memory, set `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` above the KV cache size.
+  - Lower it, for example to `256`, when a long context fails at inference with `ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY`. The compute buffer then leaves Level Zero host memory. A KV cache or recurrent-state buffer of that size also leaves it, and the NPU plugin then copies it on each inference. Example: [Qwen3.6-35B-A3B on the NPU](COOKBOOK.md#qwen36-35b-a3b-on-the-npu).
 
 ## Experimental options
 
