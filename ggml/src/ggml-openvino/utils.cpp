@@ -837,8 +837,9 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
     const auto * op = ggml_decoder->get_tensor_used_op(ggml_tensor);
 
-    if (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) || GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ||
-        GgmlOvDecoder::is_kv_idx(ggml_tensor, op)) {
+    if (!ggml_decoder->get_model_params().is_cacheless_attn &&
+        (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) || GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ||
+         GgmlOvDecoder::is_kv_idx(ggml_tensor, op))) {
         // IMROPE's inp_pos holds one plane per t/h/w/e, each as long as the graph has tokens; take the row of each plane.
         const int n_planes = GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ? GgmlOvDecoder::get_inp_pos_n_planes(op) : 1;
         const int64_t n_rows = ggml_tensor->ne[0] / n_planes;
@@ -851,7 +852,7 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
         return input_tensor;
     }
 
-    if (GgmlOvDecoder::is_output_idx(ggml_tensor, op)) {
+    if (!ggml_decoder->get_model_params().is_cacheless_attn && GgmlOvDecoder::is_output_idx(ggml_tensor, op)) {
         // The decode model computes the outputs of its one token. out_ids is empty when the graph has no output, so it
         // is not read.
         ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), ov::Shape{1, 1, 1, 1});
@@ -863,6 +864,18 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
         // One scale per token of the graph.
         ov::Tensor input_tensor(ov::element::f32, ov::Shape{1, 1, 1, 1});
         *input_tensor.data<float>() = static_cast<const float *>(ggml_tensor->data)[row];
+        return input_tensor;
+    }
+
+    if (!ggml_decoder->get_model_params().is_cacheless_attn &&
+        (GgmlOvDecoder::is_activation_input(ggml_tensor, op) || GgmlOvDecoder::is_inp_emb(ggml_tensor, op) ||
+         ggml_decoder->has_inp_embd_leaf_use(ggml_tensor))) {
+        const size_t n_embd = ggml_tensor->ne[0];
+        const size_t element_size = ggml_type_size(ggml_tensor->type);
+        ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), ov::Shape{1, 1, 1, n_embd});
+        std::memcpy(input_tensor.data(),
+                    static_cast<const char *>(ggml_tensor->data) + row * n_embd * element_size,
+                    n_embd * element_size);
         return input_tensor;
     }
 
@@ -976,7 +989,8 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
     const auto * op = ggml_decoder->get_tensor_used_op(ggml_tensor);
 
-    if (GgmlOvDecoder::is_inp_pos(ggml_tensor, op) && GgmlOvDecoder::get_inp_pos_n_planes(op) > 1) {
+    if (!ggml_decoder->get_model_params().is_cacheless_attn &&
+        GgmlOvDecoder::is_inp_pos(ggml_tensor, op) && GgmlOvDecoder::get_inp_pos_n_planes(op) > 1) {
         // IMROPE: inp_pos stacks n_planes (t/h/w/e) position planes, each of length
         // input_len; pad every plane independently so they stay aligned to chunk_size.
         const int n_planes = GgmlOvDecoder::get_inp_pos_n_planes(op);
@@ -1005,8 +1019,9 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         return input_tensor;
     }
 
-    if (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) || GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ||
-        GgmlOvDecoder::is_kv_idx(ggml_tensor, op)) {
+    if (!ggml_decoder->get_model_params().is_cacheless_attn &&
+        (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) || GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ||
+         GgmlOvDecoder::is_kv_idx(ggml_tensor, op))) {
         ov::Shape input_shape = {1, 1, 1, chunk_size};
         ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape);
         // copy the chunk_index-th chunk from ggml_tensor
@@ -1033,7 +1048,7 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         return input_tensor;
     }
 
-    if (GgmlOvDecoder::is_output_idx(ggml_tensor, op)) {
+    if (!ggml_decoder->get_model_params().is_cacheless_attn && GgmlOvDecoder::is_output_idx(ggml_tensor, op)) {
         size_t output_len = ggml_decoder->get_compute_params().output_len;
         ov::Shape input_shape = {1, 1, 1, output_len};
         ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape);
@@ -1054,6 +1069,22 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         const auto * src = static_cast<const float *>(ggml_tensor->data) + chunk_index * chunk_size;
         std::copy(src, src + chunk_valid_size, dst);
         std::fill(dst + chunk_valid_size, dst + chunk_size, 1.0f);
+        return input_tensor;
+    }
+
+    if (!ggml_decoder->get_model_params().is_cacheless_attn &&
+        (GgmlOvDecoder::is_activation_input(ggml_tensor, op) || GgmlOvDecoder::is_inp_emb(ggml_tensor, op) ||
+         ggml_decoder->has_inp_embd_leaf_use(ggml_tensor))) {
+        const size_t n_embd = ggml_tensor->ne[0];
+        const size_t element_size = ggml_type_size(ggml_tensor->type);
+        ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), ov::Shape{1, 1, chunk_size, n_embd});
+        auto * dst = static_cast<char *>(input_tensor.data());
+        const auto * src = static_cast<const char *>(ggml_tensor->data) + chunk_index * chunk_size * n_embd * element_size;
+        const size_t valid_bytes = chunk_valid_size * n_embd * element_size;
+        std::memcpy(dst, src, valid_bytes);
+        if (chunk_pad_size > 0) {
+            std::memset(dst + valid_bytes, 0, chunk_pad_size * n_embd * element_size);
+        }
         return input_tensor;
     }
 
@@ -2731,7 +2762,9 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         if (ggml_openvino_npu_release_weights_enabled() && reads_openvino_weights(cgraph)) {
             ggml_openvino_keep_weight_buffers();
         }
-        return naive_compute(cgraph, core, device, config, *r_ctx->compiled_cache);
+        const ov::AnyMap naive_config =
+            ggml_openvino_is_npu() ? ggml_openvino_npu_without_npuw(config) : config;
+        return naive_compute(cgraph, core, device, naive_config, *r_ctx->compiled_cache);
     }
 
     auto start_time = ggml_time_us();
@@ -2747,7 +2780,11 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     // is the query length of its attention.
     const auto * inp_pos = no_kv_cache ? find_inp_pos_tensor(cgraph) : get_inp_pos_tensor(cgraph);
     const auto is_prefill = no_kv_cache ? true : get_is_prefill(cgraph, inp_pos);
-    const int64_t input_tokens = inp_pos ? get_inp_pos_n_tokens(cgraph, inp_pos) : c_params.input_len;
+    const int64_t input_tokens =
+        inp_pos ? get_inp_pos_n_tokens(cgraph, inp_pos) : (c_params.input_len > 0 ? c_params.input_len : 1);
+    if (no_kv_cache && c_params.input_len <= 0) {
+        c_params.input_len = static_cast<int>(input_tokens);
+    }
     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
         fprintf(stderr, "GGML OpenVINO profiling: static graph kind=%s, input_tokens=%lld, chunk_size=%d\n",
                 is_prefill ? "prefill" : "decode", static_cast<long long>(input_tokens), prefill_chunk_size);
@@ -2764,7 +2801,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                                  !ggml_openvino_npu_hfa_prefill_enabled() && c_params.output_len <= 1 &&
                                  has_kv_shared_attention(cgraph) && !has_recurrent_state(cgraph);
     if (m_params.n_heads_kv == -1) {
-        prefill_chunk_size = inp_pos ? inp_pos->ne[0] : c_params.input_len;
+        prefill_chunk_size = static_cast<int>(input_tokens);
     }
     graph_key key(cgraph);
     static const bool cache_enabled = !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_CACHE");

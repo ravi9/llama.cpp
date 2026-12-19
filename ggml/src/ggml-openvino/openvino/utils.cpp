@@ -30,6 +30,7 @@
 #include <openvino/op/range.hpp>
 #include <openvino/op/reduce_max.hpp>
 #include <openvino/op/reduce_min.hpp>
+#include <openvino/op/pad.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/round.hpp>
 #include <openvino/op/select.hpp>
@@ -855,6 +856,7 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
     // leading expected dims we skip to be 1. Without this the rank test below never matches on
     // the stateful path and every already-resolved MoE expert-plane view is re-sliced.
     auto expected_ov_shape = context.get_view_input_ov_shape(input_index, 0);
+    auto expected_ggml_shape = context.get_view_input_ggml_shape(input_index, 0);
     auto actual_shape = input.get_partial_shape();
     if (expected_ov_shape.rank().is_static() && actual_shape.rank().is_static() &&
         expected_ov_shape.rank().get_length() >= actual_shape.rank().get_length()) {
@@ -873,8 +875,13 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
             const bool both_static_equal =
                 exp.is_static() && actual_shape[i].is_static() && exp == actual_shape[i];
             // expected dynamic, actual static: the resolved view already carries the
-            // concrete size for this fragment; reuse it rather than re-materializing.
-            const bool expected_dyn_actual_static = exp.is_dynamic() && actual_shape[i].is_static();
+            // concrete size for this fragment; reuse it rather than re-materializing,
+            // but only when the concrete size matches the view's captured size (not an
+            // unsliced source of a different length, e.g. Qwen3-ASR dropping pad tokens).
+            const bool expected_dyn_actual_static =
+                exp.is_dynamic() && actual_shape[i].is_static() &&
+                expected_ggml_shape.size() == static_cast<size_t>(expected_ov_shape.rank().get_length()) &&
+                actual_shape[i].get_length() == static_cast<int64_t>(expected_ggml_shape[i + shift]);
             if (!both_dynamic && !both_static_equal && !expected_dyn_actual_static) {
                 shapes_match = false;
                 break;
@@ -1304,6 +1311,94 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
                 }
             }
 
+            if (same_rank && axis_shift == 0) {
+                // 1D sliding-window view (overlapping windows): expand one source axis into [n_windows, window_size]
+                // using Slice + Reshape + Concat (ceil(window_size / step) contiguous chunks). Avoids materializing
+                // huge Gather index constants (e.g. 2048x512 in mtmd_audio_log_mel, which triggers NPU TDR).
+                // Must run before the same_num_elements plain-Reshape check because n_windows * window_size can equal
+                // the padded source length (e.g. gemma4a K/V block extraction).
+                const size_t ndims = view_ggml_shape.size();
+                for (size_t win_axis = 1; win_axis < ndims; ++win_axis) {
+                    const size_t batch_axis = win_axis - 1;
+                    if (view_ggml_shape[batch_axis] <= 1 || view_src_ggml_shape[batch_axis] != 1 ||
+                        view_ggml_shape[win_axis] == 0 || view_src_stride[win_axis] == 0 ||
+                        view_stride[win_axis] != view_src_stride[win_axis] ||
+                        view_stride[batch_axis] == 0 || view_stride[batch_axis] % view_src_stride[win_axis] != 0) {
+                        continue;
+                    }
+                    const size_t step = view_stride[batch_axis] / view_src_stride[win_axis];
+                    const size_t win_size = view_ggml_shape[win_axis];
+                    const size_t n_win = view_ggml_shape[batch_axis];
+                    if (step >= win_size) {
+                        continue;
+                    }
+                    bool dims_ok = true;
+                    for (size_t d = 0; d < batch_axis && dims_ok; ++d) {
+                        dims_ok = (view_ggml_shape[d] == 1 && view_src_ggml_shape[d] == 1);
+                    }
+                    for (size_t d = win_axis + 1; d < ndims && dims_ok; ++d) {
+                        dims_ok = (view_ggml_shape[d] == view_src_ggml_shape[d] &&
+                                   view_stride[d] == view_src_stride[d]);
+                    }
+                    if (!dims_ok || relative_offset % view_src_stride[win_axis] != 0) {
+                        continue;
+                    }
+                    const size_t start = relative_offset / view_src_stride[win_axis];
+                    const size_t src_len = view_src_ggml_shape[win_axis];
+                    if (start + (n_win - 1) * step + win_size <= src_len) {
+                        ov::OutputVector parts;
+                        std::vector<int64_t> chunk_shape(ndims);
+                        for (size_t d = 0; d < ndims; ++d) {
+                            chunk_shape[d] = static_cast<int64_t>(view_src_ggml_shape[d]);
+                        }
+                        chunk_shape[batch_axis] = static_cast<int64_t>(n_win);
+                        chunk_shape[win_axis] = static_cast<int64_t>(step);
+                        auto chunk_shape_const = ov::op::v0::Constant::create(ov::element::i64, {ndims}, chunk_shape);
+                        auto axis_const = ov::op::v0::Constant::create(ov::element::i64, {1},
+                                                                       {static_cast<int64_t>(win_axis)});
+                        auto one_const = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+
+                        size_t rem = win_size;
+                        size_t off = start;
+                        while (rem > 0) {
+                            const size_t take = std::min(rem, step);
+                            const size_t need_end = off + n_win * step;
+                            const size_t actual_end = std::min(need_end, src_len);
+                            ov::Output<ov::Node> sl = std::make_shared<ov::op::v8::Slice>(
+                                current,
+                                ov::op::v0::Constant::create(ov::element::i64, {1}, {static_cast<int64_t>(off)}),
+                                ov::op::v0::Constant::create(ov::element::i64, {1}, {static_cast<int64_t>(actual_end)}),
+                                one_const, axis_const);
+                            if (actual_end < need_end) {
+                                std::vector<int64_t> pads_begin(ndims, 0);
+                                std::vector<int64_t> pads_end(ndims, 0);
+                                pads_end[win_axis] = static_cast<int64_t>(need_end - actual_end);
+                                auto zero_val = ov::op::v0::Constant::create(current.get_element_type(), {}, {0});
+                                sl = std::make_shared<ov::op::v1::Pad>(
+                                    sl,
+                                    ov::op::v0::Constant::create(ov::element::i64, {ndims}, pads_begin),
+                                    ov::op::v0::Constant::create(ov::element::i64, {ndims}, pads_end),
+                                    zero_val, ov::op::PadMode::CONSTANT);
+                            }
+                            ov::Output<ov::Node> rs = std::make_shared<ov::op::v1::Reshape>(sl, chunk_shape_const, false);
+                            if (take < step) {
+                                rs = std::make_shared<ov::op::v8::Slice>(
+                                    rs,
+                                    ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
+                                    ov::op::v0::Constant::create(ov::element::i64, {1}, {static_cast<int64_t>(take)}),
+                                    one_const, axis_const);
+                            }
+                            parts.push_back(rs);
+                            off += take;
+                            rem -= take;
+                        }
+                        auto concat = std::make_shared<ov::op::v0::Concat>(parts, static_cast<int64_t>(win_axis));
+                        concat->set_friendly_name(view_name);
+                        return concat;
+                    }
+                }
+            }
+
             size_t view_elems = 1;
             size_t src_elems = 1;
             if (same_rank) {
@@ -1316,6 +1411,65 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
             bool same_num_elements = same_rank && view_elems == src_elems;
 
             if (same_rank && relative_offset == 0 && same_num_elements) {
+                // Check if the view's non-1 dimensions are transposed relative to contiguous row-major
+                // memory order (e.g. Qwen3-ASR's ggml_view_4d chunking [n_frames, n_mel] -> [100, n_mel, 1, n_chunks]
+                // where nb[3] < nb[1]). If sorting non-1 dims by descending stride yields a contiguous layout,
+                // reshape into that stride-sorted order first and then Transpose to the view's axis order.
+                const size_t ndims = view_ggml_shape.size();
+                bool non_monotonic_strides = false;
+                size_t prev_stride = SIZE_MAX;
+                for (size_t i = 0; i < ndims; ++i) {
+                    if (view_ggml_shape[i] > 1) {
+                        if (view_stride[i] > prev_stride) {
+                            non_monotonic_strides = true;
+                            break;
+                        }
+                        prev_stride = view_stride[i];
+                    }
+                }
+                if (non_monotonic_strides && view_src_stride[ndims - 1] > 0) {
+                    std::vector<size_t> order(ndims);
+                    for (size_t i = 0; i < ndims; ++i) {
+                        order[i] = i;
+                    }
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        const bool a1 = view_ggml_shape[a] == 1;
+                        const bool b1 = view_ggml_shape[b] == 1;
+                        if (a1 != b1) {
+                            return a1;  // place size-1 dims first
+                        }
+                        return view_stride[a] > view_stride[b];
+                    });
+                    size_t expected_stride = view_src_stride[ndims - 1];
+                    bool contiguous_when_sorted = true;
+                    for (size_t k = ndims; k-- > 0;) {
+                        const size_t d = order[k];
+                        if (view_ggml_shape[d] > 1) {
+                            if (view_stride[d] != expected_stride) {
+                                contiguous_when_sorted = false;
+                                break;
+                            }
+                            expected_stride *= view_ggml_shape[d];
+                        }
+                    }
+                    if (contiguous_when_sorted) {
+                        auto base_pattern = build_reshape_pattern(view_ov_shape, view_ggml_shape);
+                        std::vector<int64_t> sorted_pattern(ndims);
+                        std::vector<int64_t> inv_order(ndims);
+                        for (size_t k = 0; k < ndims; ++k) {
+                            sorted_pattern[k] =
+                                is_static ? static_cast<int64_t>(view_ggml_shape[order[k]]) : base_pattern[order[k]];
+                            inv_order[order[k]] = static_cast<int64_t>(k);
+                        }
+                        auto reshaped = std::make_shared<ov::op::v1::Reshape>(
+                            current, ov::op::v0::Constant::create(ov::element::i64, {ndims}, sorted_pattern), false);
+                        auto transposed = std::make_shared<ov::op::v1::Transpose>(
+                            reshaped, ov::op::v0::Constant::create(ov::element::i64, {ndims}, inv_order));
+                        transposed->set_friendly_name(view_name);
+                        return transposed;
+                    }
+                }
+
                 auto reshape_pattern = build_reshape_pattern(view_ov_shape, view_ggml_shape);
 
                 auto reshaped = std::make_shared<ov::op::v1::Reshape>(
