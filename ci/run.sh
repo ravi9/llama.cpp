@@ -607,12 +607,10 @@ function gg_run_test_backend_ops {
         fi
         # Only test the selected OpenVINO device; unselected devices report every op as
         # unsupported and bloat the log.
-        if [ -z "${GG_BUILD_HIGH_PERF}" ]; then
-            local ov_dev
-            ov_dev=$(./bin/llama-cli --list-devices | awk '/^[[:space:]]+OPENVINO[0-9]+:.*\(selected\)/ { sub(/:.*/, "", $1); print $1; exit }')
-            if [ -n "${ov_dev}" ]; then
-                args_extra="${args_extra} -b ${ov_dev}"
-            fi
+        local ov_dev
+        ov_dev=$(./bin/llama-cli --list-devices | awk '/^[[:space:]]+OPENVINO[0-9]+:.*\(selected\)/ { sub(/:.*/, "", $1); print $1; exit }')
+        if [ -n "${ov_dev}" ]; then
+            args_extra="${args_extra} -b ${ov_dev}"
         fi
     fi
 
