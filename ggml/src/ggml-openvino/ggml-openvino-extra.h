@@ -236,6 +236,9 @@ bool ggml_openvino_is_gpu();
 // file has a kernel for the OpenVINO op type `type`, e.g. "CustomQKVAttention".
 bool ggml_openvino_has_custom_kernel(const char * type);
 
+// True if the device is a GPU with XMX units (GPU_HW_MATMUL capability), which kernels with DPAS instructions need
+bool ggml_openvino_gpu_has_xmx();
+
 // Read n_seq_active and attention_size(_swa) from the KQ mask shape (off with GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK=1)
 bool ggml_openvino_shape_from_mask_enabled();
 

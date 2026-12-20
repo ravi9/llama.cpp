@@ -788,6 +788,22 @@ bool ggml_openvino_has_custom_kernel(const char * type) {
     return false;
 }
 
+bool ggml_openvino_gpu_has_xmx() {
+    if (!ggml_openvino_is_gpu()) {
+        return false;
+    }
+    static const bool xmx = [] {
+        try {
+            const auto caps =
+                ov_singleton_core().get_property(ggml_openvino_get_device_name(), ov::device::capabilities);
+            return std::find(caps.begin(), caps.end(), "GPU_HW_MATMUL") != caps.end();
+        } catch (...) {
+            return false;
+        }
+    }();
+    return xmx;
+}
+
 int ggml_openvino_kv_slice_base() {
     const int value = ggml_openvino_getenv_int("GGML_OPENVINO_KV_SLICE", 1);
     return value <= 0 ? 0 : value == 1 ? 1024 : value;
