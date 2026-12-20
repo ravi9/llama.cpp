@@ -216,6 +216,7 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_NPU_DECODE_LEAN_STATE` | NPU | Boolean | `0` | Models with a recurrent state (for example Qwen3.5 and LFM2): the decode graph reads and writes the state without the slot copy and the reset. See the notes. |
 | `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` | NPU | Boolean | `0` | MoE models: the single-token decode graph selects the routed experts on the device. Not for Lunar Lake. See the notes. |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND` | NPU | Boolean | `0` | Keep the ggml KV buffer non-resident and bind per-layer storage that grows with the rows in use. |
+| `GGML_OPENVINO_CUSTOM_KERNELS` | GPU | String | unset | Path of an XML file of GPU custom kernels. Ops with a kernel in the file run as custom ops. See the notes. |
 
 Notes:
 
@@ -233,6 +234,7 @@ Notes:
 - `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED`: on the Lunar Lake NPU, the generated text is unstable with it, so keep the default there. The weights of the top-k experts are gathered by the router's indices before their dequantization (the scales on the expert axis), and only those experts are computed, as with the `DEVICE_ROUTED` MoE hint of the NPUW LLM pipeline. NPUW then isolates no experts: the decode graph gets `NPUW_ONLINE_PIPELINE=REP`, `NPUW_ONLINE_KEEP_BLOCK_SIZE=4` (the smallest repeating block that is kept: 4 layers, with the expert weights as function inputs read from the weights bank) and `NPUW_UNFOLD_IREQS=YES`. Prefill stays host-routed. Without it the decode graph computes all experts per token batch and NPUW routes them on the host. If the NPU compile of the decode graph fails, the error says so and names the option. On a 32 GB machine with an 18 GB NPU shared memory limit, a 35B model with group-128 weights runs out of NPU shared memory in this mode; `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` needs less.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND`: with it, a large `-c` costs memory only for the context that is reached. `llama-perplexity` fails with it.
 - The KV layout of `GGML_OPENVINO_NPU_KV_ON_DEMAND`: [KV windows on the NPU](README.md#kv-windows-on-the-npu).
+- `GGML_OPENVINO_CUSTOM_KERNELS`: [openvino/kernels/custom_kernels.xml](../openvino/kernels/custom_kernels.xml) has the kernels for `FLASH_ATTN_EXT` on a q8_0 or q4_0 KV cache. See [openvino/kernels](../openvino/kernels/README.md).
 
 ## Deprecated: stateful execution
 
