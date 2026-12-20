@@ -1,8 +1,10 @@
 #include "../node_context.h"
 #include "../op_table.h"
 #include "../utils.h"
+#include "custom_qkv_attention.hpp"
 #include "ggml-openvino/ggml-openvino-extra.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -11,18 +13,27 @@
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
+#include <openvino/op/divide.hpp>
+#include <openvino/op/equal.hpp>
+#include <openvino/op/gather.hpp>
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/pad.hpp>
+#include <openvino/op/reduce_prod.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/scaled_dot_product_attention.hpp>
 #include <openvino/op/scatter_update.hpp>
+#include <openvino/op/select.hpp>
+#include <openvino/op/shape_of.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/softmax.hpp>
+#include <openvino/op/subtract.hpp>
 #include <openvino/op/tanh.hpp>
 #include <openvino/op/tile.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
+#include <openvino/op/variadic_split.hpp>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -109,6 +120,65 @@ static ov::Output<ov::Node> reshape_flat_kv(const ov::Output<ov::Node> & kv_flat
     return ret;
 }
 
+// How permute reads a q8_0 / q4_0 KV cache in the 4-D layout: Transpose(dequantize(VariadicSplit(cache, length)))
+struct quant_kv_read {
+    std::shared_ptr<ov::op::v1::VariadicSplit> split;  // output 0: the attended rows, as bytes
+    ov::Output<ov::Node> cache;                        // the cache after the write of this graph's rows
+    ov::Output<ov::Node> past;                         // the cache input of the model, [1, ?, Hkv, row bytes]
+    ov::Output<ov::Node> length;                       // the attended row count, i64 [1]
+};
+
+static std::optional<quant_kv_read> find_quant_kv_read(const ov::Output<ov::Node> & kv) {
+    std::vector<ov::Node *> pending{kv.get_node()};
+    std::unordered_set<ov::Node *> visited;
+    std::shared_ptr<ov::op::v1::VariadicSplit> split;
+    while (!pending.empty()) {
+        auto * node = pending.back();
+        pending.pop_back();
+        if (!visited.insert(node).second || ov::is_type<ov::op::v0::Constant>(node)) {
+            continue;
+        }
+        if (auto * s = ov::as_type<ov::op::v1::VariadicSplit>(node)) {
+            if (split && split.get() != s) {
+                return std::nullopt;
+            }
+            split = std::static_pointer_cast<ov::op::v1::VariadicSplit>(s->shared_from_this());
+            continue;
+        }
+        if (ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::v3::ScatterUpdate>(node)) {
+            continue;
+        }
+        for (const auto & input : node->inputs()) {
+            pending.push_back(input.get_source_output().get_node());
+        }
+    }
+    if (!split) {
+        return std::nullopt;
+    }
+    quant_kv_read read;
+    read.split = split;
+    read.cache = split->input_value(0);
+    auto lengths = ov::as_type_ptr<ov::op::v0::Concat>(split->get_input_node_shared_ptr(2));
+    if (!lengths || lengths->get_input_size() != 2) {
+        return std::nullopt;
+    }
+    read.length = lengths->input_value(0);
+    if (auto write = ov::as_type_ptr<ov::op::v3::ScatterUpdate>(read.cache.get_node_shared_ptr())) {
+        read.past = write->input_value(0);
+    } else {
+        read.past = read.cache;
+    }
+    if (!ov::is_type<ov::op::v0::Parameter>(read.past.get_node()) ||
+        !is_kvcache_4d_shape(read.past.get_partial_shape())) {
+        return std::nullopt;
+    }
+    return read;
+}
+
+static std::shared_ptr<ov::op::v0::Constant> i64_const(const std::vector<int64_t> & values) {
+    return ov::op::v0::Constant::create(ov::element::i64, {values.size()}, values);
+}
+
 OutputVector translate_flash_attn_ext(const NodeContext & context) {
     num_inputs_check(context, 3, 5);
     // Inputs are q, k, v, then the optional mask and sinks; supports_op rejects sinks without a mask
@@ -192,6 +262,100 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     FRONT_END_OP_CONVERSION_CHECK(logit_softcap == 0.0f || use_manual_gqa_attention,
                                   "FLASH_ATTN_EXT with logit soft-capping is not supported with different K/V head "
                                   "sizes");
+
+    // A q8_0 / q4_0 KV cache with the CustomQKVAttention and CustomQKVMerge kernels (openvino/kernels): the
+    // kernels read the cache bytes for every batch size (no dequantized copy). Head size 128 and a GQA factor that is a
+    // multiple of 4 (batch path: q heads in groups of 4) only, on GPUs with XMX (batch path: DPAS), not for the
+    // sliding-window rows (attention_size_swa).
+    const int kv_type = context.get_input_ggml_type(1);
+    if (use_manual_gqa_attention && has_mask && logit_softcap == 0.0f && head_size == 128 && factor % 4 == 0 &&
+        (kv_type == GGML_TYPE_Q8_0 || kv_type == GGML_TYPE_Q4_0) && context.get_input_ggml_type(2) == kv_type &&
+        context.get_ctx_size() > 0 && context.has_input("attention_size") &&
+        ggml_openvino_has_custom_kernel("CustomQKVAttention") && ggml_openvino_has_custom_kernel("CustomQKVMerge") &&
+        ggml_openvino_gpu_has_xmx()) {
+        const auto k_read = find_quant_kv_read(context.get_input(1));
+        const auto v_read = find_quant_kv_read(context.get_input(2));
+        const auto attention_size = context.get_input("attention_size");
+        // The kernels take Q before its permute, [B, S, Hq, D]: a permuted Q would be materialized by a slow copy.
+        const auto q_permute = ov::as_type_ptr<ov::op::v1::Transpose>(q_f32.get_node_shared_ptr());
+        const auto q_order =
+            q_permute ? ov::as_type_ptr<ov::op::v0::Constant>(q_permute->get_input_node_shared_ptr(1)) : nullptr;
+        if (k_read && v_read && k_read->length == attention_size && v_read->length == attention_size && q_order &&
+            q_order->cast_vector<int64_t>() == std::vector<int64_t>{0, 2, 1, 3}) {
+            const int64_t ctx = context.get_ctx_size();
+            const int64_t n_part = std::min<int64_t>(128, (ctx + 255) / 256);
+            // The kernels read the whole cache. Read it all with the split, with a runtime length (Maximum) so that
+            // the GPU plugin still fuses the split with the cache write into StatelessKV, which then writes the new
+            // rows in place and hands the whole cache to the kernel, the split's only reader.
+            const auto whole = std::make_shared<ov::op::v1::Maximum>(attention_size, i64_const({ctx}));
+            for (const auto * read : {&*k_read, &*v_read}) {
+                read->split->get_input_node_shared_ptr(2)->input(0).replace_source_output(whole);
+            }
+            // The query rows (B * S), padded to R: 1 for decode, else a multiple of 512, so that the kernels' shapes
+            // (#defines: compiled once per shape) take few values.
+            const auto q_rows = q_permute->input_value(0);
+            const auto q_dims = std::make_shared<ov::op::v3::ShapeOf>(q_rows);
+            const auto zero_f16 = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.0f});
+            // The row count, the padding and the padded mask [1, 1, R, ctx] are the same in every layer: made once
+            // (the kernels read the mask only below n_rows and attention_size)
+            const std::string key = "qkv_pad_" + context.get_input_names()[3];
+            if (!context.has_input(key + "_mask")) {
+                const auto rows = std::make_shared<ov::op::v1::ReduceProd>(
+                    std::make_shared<ov::op::v8::Gather>(q_dims, i64_const({0, 1}), i64_const({0})), i64_const({0}),
+                    true);
+                const auto rows_512 = std::make_shared<ov::op::v1::Multiply>(
+                    std::make_shared<ov::op::v1::Divide>(std::make_shared<ov::op::v1::Add>(rows, i64_const({511})),
+                                                         i64_const({512})),
+                    i64_const({512}));
+                const auto rows_pad = std::make_shared<ov::op::v1::Subtract>(
+                    std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::Equal>(rows, i64_const({1})),
+                                                         rows, rows_512),
+                    rows);
+                // mask [B, 1, S, L] -> [1, 1, R, ctx]; the Reshape after the Pad gives back the static dimensions,
+                // which a Pad with runtime pads loses
+                const auto mask_len = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(mask),
+                                                                           i64_const({3}), i64_const({0}));
+                const auto mask_pad = std::make_shared<ov::op::v1::Reshape>(
+                    std::make_shared<ov::op::v12::Pad>(
+                        std::make_shared<ov::op::v1::Reshape>(mask, i64_const({1, 1, -1, 0}), true),
+                        i64_const({0, 0, 0, 0}),
+                        std::make_shared<ov::op::v0::Concat>(
+                            ov::OutputVector{i64_const({0, 0}), rows_pad,
+                                             std::make_shared<ov::op::v1::Subtract>(i64_const({ctx}), mask_len)},
+                            0),
+                        zero_f16, ov::op::PadMode::CONSTANT),
+                    i64_const({1, 1, -1, ctx}), false);
+                context.put_shared(key + "_rows", rows);
+                context.put_shared(key + "_rows_pad", rows_pad);
+                context.put_shared(key + "_mask", mask_pad);
+            }
+            const auto rows = context.get_input(key + "_rows");
+            const auto rows_pad = context.get_input(key + "_rows_pad");
+            const auto mask_pad = context.get_input(key + "_mask");
+            const auto q_pad_shape = i64_const({1, -1, num_heads, head_size});
+            auto q_pad = std::make_shared<ov::op::v1::Reshape>(
+                std::make_shared<ov::op::v12::Pad>(
+                    std::make_shared<ov::op::v1::Reshape>(
+                        std::make_shared<ov::op::v0::Convert>(q_rows, ov::element::f16), q_pad_shape, false),
+                    i64_const({0, 0, 0, 0}),
+                    std::make_shared<ov::op::v0::Concat>(ov::OutputVector{i64_const({0}), rows_pad, i64_const({0, 0})},
+                                                         0),
+                    zero_f16, ov::op::PadMode::CONSTANT),
+                q_pad_shape, false);
+            auto attn = std::make_shared<CustomQKVAttention>(
+                ov::OutputVector{q_pad, k_read->split->output(0), v_read->split->output(0), mask_pad, attention_size,
+                                 rows},
+                scale, head_size, kv_type == GGML_TYPE_Q8_0 ? 0 : 1, n_part);
+            auto merged = std::make_shared<CustomQKVMerge>(attn, head_size, n_part, num_heads);
+            // [1, R, Hq, D] -> the real rows, [B, S, Hq, D] f32
+            res = std::make_shared<ov::op::v0::Convert>(
+                std::make_shared<ov::op::v1::Reshape>(
+                    std::make_shared<ov::op::v8::Slice>(merged, i64_const({0}), rows, i64_const({1}), i64_const({1})),
+                    q_dims, false),
+                ov::element::f32);
+            return rename_outputs_with_suffix({res}, context.get_name());
+        }
+    }
 
     if (use_manual_gqa_attention) {
         // Q, K, V arrive as [B, n_heads(_kv), S, head_size], where B is the active
