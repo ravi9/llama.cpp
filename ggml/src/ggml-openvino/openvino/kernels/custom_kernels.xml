@@ -1,0 +1,42 @@
+<!-- GPU custom kernels for ggml-openvino (GGML_OPENVINO_CUSTOM_KERNELS). One CustomLayer per OpenVINO op type. -->
+
+<!-- CustomQKVAttention: attention on a q8_0 / q4_0 KV cache (llama.cpp layout) for decode (one range of keys per
+     work-group) and batches (one tile of query rows per work-group); CustomQKVMerge combines the entries -->
+<CustomLayer name="CustomQKVAttention" type="SimpleGPU" version="1">
+    <Kernel entry="custom_qkv_attention">
+        <Source filename="custom_qkv_attention.cl"/>
+        <Define name="SCALE" param="scale" type="float"/>
+        <Define name="HEAD_SIZE" param="head_size" type="int"/>
+        <Define name="KV_TYPE" param="kv_type" type="int"/>
+    </Kernel>
+    <Buffers>
+        <Tensor arg-index="0" type="input" port-index="0" format="BFYX"/>
+        <!-- K, V: "any" = no reorder in front of the kernel, which reads the cache in place (the plugin's view of the
+             cache has padding, which a BFYX reorder would copy away: the whole cache per layer and token) -->
+        <Tensor arg-index="1" type="input" port-index="1" format="any"/>
+        <Tensor arg-index="2" type="input" port-index="2" format="any"/>
+        <Tensor arg-index="3" type="input" port-index="3" format="BFYX"/>
+        <Tensor arg-index="4" type="input" port-index="4" format="BFYX"/>
+        <Tensor arg-index="5" type="input" port-index="5" format="BFYX"/>
+        <Tensor arg-index="6" type="output" port-index="0" format="BFYX"/>
+    </Buffers>
+    <!-- output [B, Hkv, Y, ...]: 256 work-items per (KV head, key range) for decode (B = 1), 1024 per (KV head, tile of
+         query rows, key split) for batches (B = 4); KV heads first so that the work-groups that run together read the
+         same rows -->
+    <WorkSizes global="256*B*F,Y*B" local="256*B,1"/>
+</CustomLayer>
+
+<!-- CustomQKVMerge: combines the entries of CustomQKVAttention -> [1, R, Hq, D] -->
+<CustomLayer name="CustomQKVMerge" type="SimpleGPU" version="1">
+    <Kernel entry="custom_qkv_merge">
+        <Source filename="custom_qkv_merge.cl"/>
+        <Define name="HEAD_SIZE" param="head_size" type="int"/>
+        <Define name="N_PART" param="n_part" type="int"/>
+    </Kernel>
+    <Buffers>
+        <Tensor arg-index="0" type="input" port-index="0" format="BFYX"/>
+        <Tensor arg-index="1" type="output" port-index="0" format="BFYX"/>
+    </Buffers>
+    <!-- output [1, R, Hq, D]: one work-group of D work-items per (q head, query row) -->
+    <WorkSizes global="X*Y,F" local="X,1"/>
+</CustomLayer>

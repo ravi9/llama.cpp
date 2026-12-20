@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml.h"
 #include "model-cache.h"
+#include "openvino/op/custom_qkv_attention.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -16,6 +17,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <openvino/core/op_extension.hpp>
 #include <openvino/core/version.hpp>
 #include <openvino/runtime/intel_gpu/ocl/ocl.hpp>
 #include <openvino/runtime/intel_npu/level_zero/level_zero.hpp>
@@ -30,7 +32,13 @@ extern char ** environ;
 #endif
 
 ov::Core & ov_singleton_core() {
-    static ov::Core core;
+    static ov::Core core = [] {
+        ov::Core c;
+        // Lets OpenVINO recreate the custom ops when it loads a compiled model from the cache.
+        c.add_extension(std::make_shared<ov::OpExtension<ov::frontend::ggml::op::CustomQKVAttention>>());
+        c.add_extension(std::make_shared<ov::OpExtension<ov::frontend::ggml::op::CustomQKVMerge>>());
+        return c;
+    }();
     return core;
 }
 
