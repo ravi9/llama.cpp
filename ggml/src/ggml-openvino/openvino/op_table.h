@@ -54,6 +54,9 @@ GGML_OP_CONVERTER(translate_pad);
 GGML_OP_CONVERTER(translate_ssm_conv);
 GGML_OP_CONVERTER(translate_ssm_scan);
 GGML_OP_CONVERTER(translate_gated_delta_net);
+GGML_OP_CONVERTER(translate_lightning_indexer);
+GGML_OP_CONVERTER(translate_dsv4_hc_pre);
+GGML_OP_CONVERTER(translate_dsv4_hc_post);
 // The device runs GatedDeltaNet with a gate per key dimension; otherwise the translator falls back to its reference loop
 bool gdn_per_key_gate_supported();
 

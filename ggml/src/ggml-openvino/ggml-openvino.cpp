@@ -2835,6 +2835,26 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
     }
 
     switch (op->op) {
+    case GGML_OP_DSV4_HC_PRE:
+    case GGML_OP_DSV4_HC_POST:
+        if (!ggml_openvino_is_gpu() || ggml_openvino_is_static() || is_stateful_enabled() ||
+            op->type != GGML_TYPE_F32 ||
+            (op->op == GGML_OP_DSV4_HC_PRE && op->op_params[1] == 0) ||
+            (op->op == GGML_OP_DSV4_HC_POST && op->src[3] != nullptr)) {
+            return {false, "DSV4_HC requires gated pre or identity post with F32 tensors on dynamic stateless GPU"};
+        }
+        break;
+    case GGML_OP_LIGHTNING_INDEXER: {
+        const auto * q = op->src[0];
+        const auto * k = op->src[1];
+        const auto * mask = op->src[3];
+        if (!ggml_openvino_is_gpu() || ggml_openvino_is_static() || is_stateful_enabled() ||
+            (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) ||
+            (mask->ne[3] != 1 && mask->ne[3] != q->ne[3])) {
+            return {false, "LIGHTNING_INDEXER requires floating-point keys and broadcastable mask streams on dynamic stateless GPU"};
+        }
+        break;
+    }
     case GGML_OP_TOP_K: {
         if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32 || ggml_openvino_is_npu()) {
             return {false, "TOP_K requires F32 input and I32 output on CPU or GPU"};
@@ -2885,7 +2905,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (GgmlOvDecoder::is_conv_state_snapshot_writeback(op) && ggml_openvino_is_static()) {
             return {false, "convolution snapshots require dynamic execution"};
         }
-        if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0]) && !is_static_weight_plane(op->src[0])) {
+        if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0]) && !is_static_weight_plane(op->src[0]) &&
+            !(ggml_openvino_is_gpu() && !ggml_openvino_is_static() && !is_stateful_enabled() &&
+              GgmlOvDecoder::is_indexer_cache_gather(op))) {
             return {false, "GET_ROWS from a view at an offset into a plain tensor is not supported"};
         }
         static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();

@@ -11,18 +11,32 @@
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
+#include <openvino/op/equal.hpp>
+#include <openvino/op/gather.hpp>
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/maximum.hpp>
+#include <openvino/op/minimum.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/pad.hpp>
+#include <openvino/op/range.hpp>
+#include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/scaled_dot_product_attention.hpp>
 #include <openvino/op/scatter_update.hpp>
+#include <openvino/op/select.hpp>
+#include <openvino/op/shape_of.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/softmax.hpp>
+#include <openvino/op/subtract.hpp>
 #include <openvino/op/tanh.hpp>
 #include <openvino/op/tile.hpp>
+#include <openvino/op/topk.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
+#if __has_include(<openvino/op/sparse_attention.hpp>)
+#include <openvino/op/sparse_attention.hpp>
+#define GGML_OPENVINO_HAS_SPARSE_ATTENTION
+#endif
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -109,6 +123,47 @@ static ov::Output<ov::Node> reshape_flat_kv(const ov::Output<ov::Node> & kv_flat
     return ret;
 }
 
+#ifdef GGML_OPENVINO_HAS_SPARSE_ATTENTION
+static ov::Output<ov::Node> translate_qsa_attention(const ov::Output<ov::Node> & query,
+                                                    const ov::Output<ov::Node> & key,
+                                                    const ov::Output<ov::Node> & value,
+                                                    const ov::Output<ov::Node> & mask,
+                                                    const ov::Output<ov::Node> & scale,
+                                                    int32_t max_selected) {
+    using ov::element::i32;
+    const auto scalar = [](int32_t v) { return ov::op::v0::Constant::create(i32, {}, {v}); };
+    // Keep the physical KV cells from the GGML mask. A logical pool can span disjoint cells.
+    const auto width = std::make_shared<ov::op::v8::Gather>(
+        std::make_shared<ov::op::v3::ShapeOf>(mask, i32), scalar(3), scalar(0));
+    const auto rows = std::make_shared<ov::op::v4::Range>(scalar(0), width, scalar(1), i32);
+    const auto visible = std::make_shared<ov::op::v1::Equal>(
+        mask, ov::op::v0::Constant::create(mask.get_element_type(), {}, {0}));
+    const auto candidates = std::make_shared<ov::op::v1::Select>(visible, rows, scalar(INT32_MAX));
+    const auto capacity = std::make_shared<ov::op::v1::Minimum>(width, scalar(max_selected));
+    const auto selected = std::make_shared<ov::op::v11::TopK>(
+        candidates, capacity, -1, ov::op::TopKMode::MIN, ov::op::TopKSortType::SORT_VALUES, i32);
+    const auto count = std::make_shared<ov::op::v1::ReduceSum>(
+        std::make_shared<ov::op::v0::Convert>(visible, i32), scalar(-1), false);
+    const auto axis = ov::op::v0::Constant::create(i32, {1}, {2});
+    const auto query_length = std::make_shared<ov::op::v8::Gather>(
+        std::make_shared<ov::op::v3::ShapeOf>(query, i32), axis, scalar(0));
+    const auto extra_rows = std::make_shared<ov::op::v1::Subtract>(
+        query_length, ov::op::v0::Constant::create(i32, {1}, {1}));
+    const auto pads_end = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+        ov::op::v0::Constant::create(i32, {2}, {0, 0}), extra_rows,
+        ov::op::v0::Constant::create(i32, {1}, {0})}, 0);
+    const auto pads_begin = ov::op::v0::Constant::create(i32, {4}, {0});
+    const auto padded_key = std::make_shared<ov::op::v12::Pad>(key, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
+    const auto padded_value = std::make_shared<ov::op::v12::Pad>(value, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
+    const auto key_length = std::make_shared<ov::op::v8::Gather>(
+        std::make_shared<ov::op::v3::ShapeOf>(padded_key, i32), axis, scalar(0));
+
+    // Single-cell blocks have no incomplete tail. Padding puts every selected cell inside the causal bound.
+    return std::make_shared<ov::op::v17::SparseAttention>(query, padded_key, padded_value, selected->output(0), count,
+                                                        key_length, scale, 1, 1, true);
+}
+#endif
+
 OutputVector translate_flash_attn_ext(const NodeContext & context) {
     num_inputs_check(context, 3, 5);
     // Inputs are q, k, v, then the optional mask and sinks; supports_op rejects sinks without a mask
@@ -174,6 +229,22 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     const int64_t num_heads_kv = k_shape[1];
     const int64_t head_size = q_shape[3];
     const int64_t factor = num_heads / num_heads_kv;
+
+#ifdef GGML_OPENVINO_HAS_SPARSE_ATTENTION
+    const int32_t max_selected = context.get_output_op_params()[4];
+    if (ggml_openvino_is_gpu() && !context.is_static() && !context.is_stateful() && has_mask && !has_sink &&
+        max_selected > 0 && logit_softcap == 0.0f && context.get_input_names()[3].rfind("kq_mask_qsa-", 0) == 0 &&
+        head_size % 16 == 0 && v_shape[3] % 16 == 0 &&
+        k.get_element_type() == ov::element::f16 && v.get_element_type() == ov::element::f16) {
+        auto query = std::make_shared<ov::op::v1::Reshape>(q,
+            ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {0, num_heads, -1, head_size}), true);
+        auto sparse = translate_qsa_attention(query, k, v, mask, scale_node, max_selected);
+        auto transposed = std::make_shared<ov::op::v1::Transpose>(
+            sparse, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+        res = std::make_shared<ov::op::v0::Convert>(transposed, ov::element::f32);
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
+#endif
 
     // Manual GQA attention: enabled by default on GPU in stateless mode.
     // Set GGML_OPENVINO_MANUAL_GQA_ATTN to a positive value (e.g. 1) to force-enable,

@@ -71,6 +71,11 @@ struct graph_key {
         for (int i = 0; i < n_leaves; ++i) {
             add_name(cgraph->leafs[i]->name);
         }
+        // QSA pool bounds and temporary mask shapes are captured when the graph is translated.
+        const bool has_qsa = std::any_of(graph_nodes.begin(), graph_nodes.end(), [](const ggml_tensor * node) {
+            return node->op == GGML_OP_LIGHTNING_INDEXER || strncmp(node->name, "indexer_k_raw-", 14) == 0;
+        });
+        std::unordered_set<const ggml_tensor *> recorded_qsa_inputs;
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
             add_name(node->name);
@@ -89,6 +94,13 @@ struct graph_key {
                     continue;
                 }
                 const auto * root = src->view_src ? src->view_src : src;
+                if (has_qsa && (root->flags & GGML_TENSOR_FLAG_INPUT) && recorded_qsa_inputs.insert(root).second) {
+                    std::string shape = "qsa_input_" + GgmlOvDecoder::get_tensor_name(cgraph, root);
+                    for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                        shape += ":" + std::to_string(root->ne[dim]);
+                    }
+                    input_srcs.push_back(std::move(shape));
+                }
                 if (!dynamic_vision && (root->flags & GGML_TENSOR_FLAG_INPUT) &&
                     std::strcmp(root->name, "inp_raw") == 0 && recorded_inp_raw.insert(root).second) {
                     std::string shape = "inp_raw:";

@@ -796,16 +796,33 @@ public:
     // SET_ROWS into a column range of each row of a plain 2-D buffer, e.g. build_layer_inp_dev(): every enabled layer
     // input goes to view_2d(layer_inp_dev, n_embd, n_batch, nb1, col * n_embd * elem) at the batch rows of the ubatch.
     // The buffer sits in a regular device buffer, so is_kvcache() matches it: check this first
-    static bool is_column_set_rows(const ggml_tensor * node) {
-        if (node == nullptr || node->op != GGML_OP_SET_ROWS || node->src[2] == nullptr ||
-            node->src[2]->op != GGML_OP_VIEW) {
+    static bool is_column_view(const ggml_tensor * dst) {
+        if (dst == nullptr || dst->op != GGML_OP_VIEW) {
             return false;
         }
-        const ggml_tensor * dst = node->src[2];
         const ggml_tensor * buf = dst->view_src;
         return buf != nullptr && buf->op == GGML_OP_NONE && !is_recurrent_cache(buf) && buf->ne[2] == 1 &&
                buf->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 && dst->ne[0] < buf->ne[0] &&
                dst->nb[0] == buf->nb[0] && dst->nb[1] == buf->nb[1] && dst->ne[1] == buf->ne[1];
+    }
+
+    static bool is_column_set_rows(const ggml_tensor * node) {
+        return node != nullptr && node->op == GGML_OP_SET_ROWS && is_column_view(node->src[2]);
+    }
+
+    static bool is_indexer_cache(const ggml_tensor * node) {
+        return node != nullptr && strncmp(node->name, "cache_idx_k_l", 13) == 0;
+    }
+
+    static bool is_indexer_cache_gather(const ggml_tensor * node) {
+        if (node->op != GGML_OP_GET_ROWS || !is_column_view(node->src[0])) {
+            return false;
+        }
+        const auto * view = node->src[0];
+        const auto * base = view->view_src;
+        return is_indexer_cache(base) && (view->type == GGML_TYPE_F16 || view->type == GGML_TYPE_F32) &&
+               ggml_is_contiguous(base) && view->view_offs % view->nb[0] == 0 &&
+               view->view_offs / view->nb[0] <= static_cast<size_t>(base->ne[0] - view->ne[0]);
     }
 
     // SET_ROWS into a KV cache, directly or through the [1, n] reshape of the transposed V cache with `-fa off`.

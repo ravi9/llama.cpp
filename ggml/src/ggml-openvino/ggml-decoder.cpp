@@ -416,15 +416,7 @@ static std::string get_tensor_ov_name(const ggml_cgraph * cgraph, const ggml_ten
 }
 
 std::string GgmlOvDecoder::get_position_input_ov_name(const ggml_tensor * tensor) const {
-    // Keep independent spatial position tensors on independent ports.
-    for (int i = 0; i < m_cgraph->n_nodes; ++i) {
-        const auto * node = m_cgraph->nodes[i];
-        if (node->op == GGML_OP_ROPE) {
-            if (node->src[1] != tensor) { return get_tensor_name(m_cgraph, tensor); }
-            break;
-        }
-    }
-    return "inp_pos";
+    return find_inp_pos_tensor(m_cgraph) == tensor ? "inp_pos" : get_tensor_name(m_cgraph, tensor);
 }
 
 static std::string get_tensor_graph_input_ov_name(const GgmlOvDecoder * decoder,
@@ -838,6 +830,9 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         break;
     }
     case GGML_OP_GET_ROWS: {
+        if (!m_is_static && !m_is_stateful && ggml_openvino_is_gpu() && is_indexer_cache_gather(node)) {
+            return 6;
+        }
         // GET_ROWS gathering recurrent state cache rows via the inp->s_copy index list:
         // src[0] is a reshape of cache_r/cache_s, src[1] is a view of the s_copy leaf, or the leaf itself
         // when one gather covers all states (see build_rs).
@@ -3789,6 +3784,13 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
         }
         case GGML_OP_SSM_CONV:
             m_node_dynamic_dims[node] = (m_node_dynamic_dims[node->src[0]] != -1) ? 1 : -1;
+            break;
+        case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_DSV4_HC_PRE:
+            m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] == 2 ? 1 : -1;
+            break;
+        case GGML_OP_DSV4_HC_POST:
+            m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] == 1 ? 2 : -1;
             break;
         case GGML_OP_GATED_DELTA_NET:
             m_node_dynamic_dims[node] = 1;
