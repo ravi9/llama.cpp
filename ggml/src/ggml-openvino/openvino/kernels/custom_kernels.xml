@@ -9,6 +9,9 @@
         <Define name="HEAD_SIZE" param="head_size" type="int"/>
         <Define name="KV_TYPE" param="kv_type" type="int"/>
     </Kernel>
+    <!-- 128 registers per thread: the batch path needs work-groups of 1024 work-items; with 256 (the compiler's
+         choice on some GPUs) the limit is 512 -->
+    <CompilerOptions options="-cl-intel-128-GRF-per-thread"/>
     <Buffers>
         <Tensor arg-index="0" type="input" port-index="0" format="BFYX"/>
         <!-- K, V: "any" = no reorder in front of the kernel, which reads the cache in place (the plugin's view of the
