@@ -36,6 +36,9 @@ All `GGML_OPENVINO_*` variables in [docs/backend/OPENVINO.md](../../../../docs/b
   so it has no effect.
 - Stateful execution uses the frontend's `GGUFMakeStateful`, followed by the shared `KVStateSeqAxis` relayout and a
   rewrite of the attention masks to the length of the state.
+- A quantized KV cache (`-ctk` / `-ctv` `q8_0` or `q4_0`) is not supported. It stops with an error if the cache is in
+  this backend's buffer; with `-nkvo` the attention runs on the CPU instead.
+- `MUL_MAT` with an f32-precision src1 (`ggml_prec_set_src(..., GGML_PREC_F32, 1)`) and `SOLVE_TRI` run on the CPU.
 
 Settings that only apply to this path:
 

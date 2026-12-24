@@ -5,11 +5,14 @@
 //   openvino/       the in-tree GGML-to-OpenVINO translator (default)
 //   frontend-gguf/  the OpenVINO GGUF frontend, openvino::frontend::gguf (GGML_OPENVINO_GGUF_FRONTEND=ON)
 
+#include "ggml.h"
+
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct ggml_cgraph;
 struct ggml_tensor;
@@ -21,6 +24,10 @@ namespace ov {
 class Model;
 class Node;
 }  // namespace ov
+
+namespace ov::frontend::ggml {
+struct PagedGdnBanks;
+}  // namespace ov::frontend::ggml
 
 struct ggml_openvino_op_support {
     bool is_supported = true;
@@ -52,9 +59,16 @@ std::shared_ptr<ov::Model> ov_frontend_convert(const std::shared_ptr<GgmlOvDecod
 // same cases.
 ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op);
 
+// Why the frontend can't translate this GATED_DELTA_NET variant, nullptr if it can. The shared GATED_DELTA_NET rules
+// check it in their order (it aborts under GGML_OPENVINO_GDN_NATIVE_STATE, like the other GATED_DELTA_NET reasons).
+const char * ov_frontend_gdn_unsupported_reason(const ggml_tensor * op);
+
 // Whether the frontend resolves src[i] of `op` although its strides are not on an element grid (see
 // ggml_openvino_has_strides_on_element_grid).
 bool ov_frontend_supports_off_grid_src(const ggml_tensor * op, int i);
+
+// Whether the frontend resolves src[i] of `op` although it is a view whose rows overlap (e.g. a sliding window).
+bool ov_frontend_supports_overlapping_rows_src(const ggml_tensor * op, int i);
 
 // True if the frontend reads the KV cache through windows the backend chooses: attention_size rounded up to a power of
 // two on GPU and, on static (NPU) graphs, prefill windows, decode buckets, head-major KV and HFA, with the KQ mask
@@ -62,13 +76,27 @@ bool ov_frontend_supports_off_grid_src(const ggml_tensor * op, int i);
 // the live KV length of the graph on dynamic graphs and binds the whole context on static graphs.
 bool ov_frontend_kv_windows();
 
-// Name prefix of the Assign variables through which a frontend's recurrent replay writes a caller-owned remote cache
-// bank (in-tree translator: RecurrentReplayFusion). The backend binds these states to the cache after compilation.
-inline constexpr std::string_view ov_frontend_replay_cache_state_prefix = "__ggml_replay_cache_";
+// True if a stateful KV cache grows by the graph's token count (IMROPE packs several position planes per token into
+// inp_pos); false if it grows by inp_pos->ne[0].
+bool ov_frontend_stateful_kv_by_tokens();
 
-// Called before each inference of a compiled graph, for the frontend's own preparation of the bound inputs (in-tree
-// translator: the recurrent state moves of PagedGatedDeltaNet, see prepare_paged_gdn_banks).
-void ov_frontend_prepare_infer(const GgmlOvDecoder & decoder);
+// Name prefixes of a frontend's recurrent replay (in-tree translator: RecurrentReplayFusion): the inputs that bind a
+// whole cache bank, and the outputs that hold the updated rows of a bank. The backend binds them to the cache.
+inline constexpr std::string_view ov_frontend_replay_bank_input_prefix = "__ggml_replay_input_";
+inline constexpr std::string_view ov_frontend_replay_cache_rows_prefix = "__ggml_replay_rows_";
+
+// First cache slot of the recurrent state rows that the converted model reads and writes compactly, -1 if there is none
+// (in-tree translator: RecurrentStateRows).
+int64_t ov_frontend_compact_recurrent_slot_begin(const GgmlOvDecoder & decoder);
+
+// The cache banks that the converted model updates in place (in-tree translator: PagedGatedDeltaNet), found from the
+// compiled model's input and output names. Empty if there are none.
+ov::frontend::ggml::PagedGdnBanks ov_frontend_paged_gdn_banks(const GgmlOvDecoder & decoder,
+                                                              const std::vector<std::string> & inputs,
+                                                              const std::vector<std::string> & outputs);
+
+// Called before each inference: the row moves of the banks from ov_frontend_paged_gdn_banks().
+void ov_frontend_prepare_paged_gdn_banks(const GgmlOvDecoder & decoder, const std::vector<std::string> & banks);
 
 // Short frontend name for logs, e.g. "ggml" or "gguf".
 const char * ov_frontend_name();
@@ -79,8 +107,8 @@ uint64_t ov_frontend_cache_salt();
 // Provided by the backend:
 // supports_op() of the backend apart from the device selection: ov_frontend_supports_op() plus the shared rules
 ggml_openvino_op_support ggml_openvino_op_supported(const ggml_tensor * op);
-// the tensor types the backend handles, for `op` and its sources
-ggml_openvino_op_support ggml_openvino_supports_op_types(const ggml_tensor * op);
+// whether the backend handles tensors of this type
+bool ggml_openvino_supports_type(ggml_type type);
 // whether every stride of `t` is a multiple of the next smaller one (OV slices whole elements per axis)
 bool ggml_openvino_has_strides_on_element_grid(const ggml_tensor * t);
 // whether src[i] of `op` is a quantized tensor shape the backend's weight decompression handles (2-D, or a 3-D

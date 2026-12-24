@@ -101,9 +101,9 @@ ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base) {
     // address on a 32 GB system and the load hangs. A cache hit needs the same experts as an earlier token, which is
     // rare with 256 experts, so the pool is off by default.
     moe_config.insert({"NPUW_MOE_POOL_SIZE", "0"});
-    // Prefill runs the routed experts in chunks of tokens. By default NPUW compiles 8 chunk sizes (16 to 512); a
-    // 128-token chunk gives each of 256 experts about 4 tokens, so one small size is enough.
-    moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", "16"});
+    // Prefill runs the routed experts in chunks of tokens. By default NPUW compiles 8 chunk sizes (16 to 512); one size
+    // uses less memory.
+    moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", std::to_string(ggml_openvino_npu_moe_token_chunk())});
     // tags are appended to the ones that are set
     auto append_tag = [&](const char * key, const std::string & tag) {
         auto it = moe_config.find(key);

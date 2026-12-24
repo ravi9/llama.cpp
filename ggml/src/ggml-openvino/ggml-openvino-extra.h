@@ -14,11 +14,10 @@
 #include <optional>
 #include <string>
 
-// ExtraQuantType enum - defines requantization target formats
-// Q4_1_64: u4, group 64, *true* asymmetric (per-group scale and zero point). Note that
-// Q4_0_128/Q4_0_C are symmetric despite taking the unsigned branch of quantize_q4_0 -- that branch
-// pins zp to 8 with d = max/-8, which is algebraically symmetric.
-enum class ExtraQuantType { F16, Q4_0_C, Q8_1_C, Q4_0_128, Q4_0_64, Q8_0_C, Q8_0_32, Q4_1_64 };
+// Requantization target formats. Q4_0_* and Q8_0_C are symmetric: signed i4/i8 weights and no zero point.
+// Q4_1_64 is asymmetric: u4 weights with a scale and an integer zero point per group of 64.
+// The model cache key hashes these values (utils.cpp), so do not change them.
+enum class ExtraQuantType { F16 = 0, Q4_0_C = 1, Q4_0_128 = 3, Q8_0_C = 5, Q4_1_64 = 7 };
 
 ov::Core & ov_singleton_core();
 
@@ -250,6 +249,9 @@ bool ggml_openvino_kv_4d_enabled();
 // Load MXFP4 MoE experts as f4e2m1 weight and f32 scale planes for GatherMatmulCompressed, instead of raw blocks
 bool ggml_openvino_mxfp4_gather_matmul_enabled();
 
+// Load MXFP4 MoE experts as i4 with one f16 scale per MXFP4 block (GPU, without GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL)
+bool ggml_openvino_mxfp4_experts_as_i4(const ggml_tensor * tensor);
+
 // GDN q pre-scale for eligible graphs on the NPU static path. On by default;
 // GGML_OPENVINO_GDN_Q_SCALE=0 (or a negative or non-numeric value) turns it off.
 bool ggml_openvino_gdn_prescale_enabled();
@@ -270,7 +272,7 @@ bool ggml_openvino_npu_is_4000();
 // graphs (prefill), one step for single-token graphs (decode).
 // The NPU4000 GDN prefill kernel drives the DPU from SHAVE, which the LNL firmware does not support. On Linux the
 // decode kernel loses the device too (ZE_RESULT_ERROR_DEVICE_LOST).
-// Default: on for NPU4000 only. GGML_OPENVINO_GDN_DECOMPOSE=0 turns it off, a positive integer forces it on.
+// On by default for NPU4000. GGML_OPENVINO_GDN_DECOMPOSE=1 enables it on any NPU.
 // Snapshot (MTP) graphs still use the op.
 bool ggml_openvino_gdn_decompose_enabled();
 
@@ -289,6 +291,9 @@ bool ggml_openvino_moe_tiled_enabled();
 // Tokens per chunk of the decomposed GATED_DELTA_NET: GGML_OPENVINO_GDN_DECOMPOSE_CHUNK,
 // a power of 2 in [2, 128], default 16.
 int ggml_openvino_gdn_decompose_chunk();
+
+// Tokens per expert call in the NPU MoE prefill (NPUW_MOE_TOKEN_CHUNK_SIZE): GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK, default 64.
+int ggml_openvino_npu_moe_token_chunk();
 
 // Largest single memory object the device can allocate, SIZE_MAX when there is no known limit
 size_t ggml_openvino_max_alloc_size(const std::string & device);
@@ -321,8 +326,8 @@ bool ggml_openvino_gpu_u2_matmul_broken();
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant = false);
 
 // True if an asymmetric weight keeps an exact f16 zero point instead of a rounded integer one.
-// Always true for MoE expert weights (llama.cpp's *_exps / *_chexps tensors). Other weights need
-// GGML_OPENVINO_EXACT_ZERO_POINT.
+// MoE expert weights (llama.cpp's *_exps / *_chexps tensors) always do, other 2D weights with GGML_OPENVINO_EXACT_ZERO_POINT.
+// A requantized weight keeps an integer zero point, also a MoE expert that the GPU requantizes to Q4_1_64.
 bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor);
 
 // True if a dense asymmetric weight keeps the rounded integer zero point, which the fast compressed MatMul of the GPU plugin needs, and MUL_MAT adds back the rounding error. GPU only, opt-in with GGML_OPENVINO_ZP_CORRECTION=1.

@@ -4,6 +4,7 @@
 #include "../ggml-quants.h"
 #include "../openvino/pass/align_eltwise_ranks.h"
 #include "../openvino/pass/keep_cache_results.h"
+#include "../openvino/paged_gdn_fusion.h"
 #include "../openvino/pass/kv_state_seq_axis.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
@@ -127,8 +128,8 @@ std::shared_ptr<GgmlOvDecoder> ov_frontend_make_decoder(
     return decoder;
 }
 
-// The stateful KV state is Concat-appended and holds exactly the positions 0..last_pos, while ggml
-// binds masks sized to its own (padded) cache. Re-slice the full mask to the state length, and rebuild
+// The stateful KV state is Concat-appended and holds one row per cached token, while ggml binds masks sized to its
+// own (padded) cache. Re-slice the full mask to the state length, and rebuild
 // the sliding-window mask from positions, since ggml caps self_kq_mask_swa at the SWA cache size
 // while the state keeps growing. The window is the runtime input "swa_window": it is recovered from
 // each call's ggml mask, and the value seen when the model is compiled (e.g. 1 for a one-token
@@ -174,9 +175,25 @@ static bool rewrite_stateful_masks(const std::shared_ptr<ov::Model> & model) {
             input.replace_source_output(replacement);
         }
     };
+    // The state holds one row per cached token. With M-RoPE the positions can repeat or jump (image tokens), so take
+    // the length from a KV state (Assign(Concat(past, new_rows))) and use the positions only if there is none.
+    ov::Output<ov::Node> state_len;
+    for (const auto & sink : model->get_sinks()) {
+        auto concat = ov::as_type_ptr<v0::Concat>(sink->get_input_node_shared_ptr(0));
+        if (ov::as_type_ptr<v6::Assign>(sink) && concat) {
+            const auto rank = concat->get_output_partial_shape(0).rank();
+            if (rank.is_static()) {
+                const int64_t axis = concat->get_axis() < 0 ? concat->get_axis() + rank.get_length() : concat->get_axis();
+                state_len = std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(concat, ov::element::i64),
+                                                         i64(axis), i64_scalar(0));
+                break;
+            }
+        }
+    }
     auto slice_to_state = [&](const std::shared_ptr<v0::Parameter> & mask) {
         const auto uses = mask->output(0).get_target_inputs();
-        auto sliced = std::make_shared<v8::Slice>(mask, i64(0), last_pos_plus_one(mask), i64(1), i64(3));
+        auto stop = state_len.get_node() ? state_len : last_pos_plus_one(mask);
+        auto sliced = std::make_shared<v8::Slice>(mask, i64(0), stop, i64(1), i64(3));
         replace_uses(uses, sliced);
     };
     for (const auto & mask : masks) {
@@ -293,9 +310,23 @@ bool ov_frontend_kv_windows() {
     return false;
 }
 
-void ov_frontend_prepare_infer(const GgmlOvDecoder &) {
-    // The GGUF frontend binds its inputs as they are.
+bool ov_frontend_stateful_kv_by_tokens() {
+    // IMROPE models: the state grows by tokens, not by position planes.
+    return true;
 }
+
+int64_t ov_frontend_compact_recurrent_slot_begin(const GgmlOvDecoder &) {
+    return -1;
+}
+
+ov::frontend::ggml::PagedGdnBanks ov_frontend_paged_gdn_banks(const GgmlOvDecoder &,
+                                                              const std::vector<std::string> &,
+                                                              const std::vector<std::string> &) {
+    // The GGUF frontend does not update cache banks in place.
+    return {};
+}
+
+void ov_frontend_prepare_paged_gdn_banks(const GgmlOvDecoder &, const std::vector<std::string> &) {}
 
 const char * ov_frontend_name() {
     return "gguf";

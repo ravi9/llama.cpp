@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <openvino/core/version.hpp>
 #include <string>
 #include <utility>
 #include <vector>
@@ -68,6 +67,11 @@ static bool is_supported_flash_attn_pattern(const ggml_tensor * op) {
                 continue;
             }
             if (i == 2 && src->src[0]->op == GGML_OP_RMS_NORM && src->src[0]->view_src == nullptr) {
+                continue;
+            }
+            // Cacheless vision/audio K/V cast to f16 via CPY before PERMUTE (e.g. Qwen2.5-VL, Qwen3-VL, Qwen3-ASR)
+            if (i > 0 && src->src[0]->op == GGML_OP_CPY && src->src[0]->view_src == nullptr &&
+                src->src[0]->src[0] != nullptr) {
                 continue;
             }
             // MLA: Q = PERMUTE -> CONCAT(q_nope_absorbed, q_pe); V = PERMUTE -> VIEW -> VIEW -> K cache
@@ -164,8 +168,8 @@ static bool tensor_view_fits_src_buffer(const ggml_tensor * tensor) {
 }
 
 static bool supports_replay_cache_banks() {
-    return ggml_openvino_is_gpu() && !ggml_openvino_is_static() && !ggml_openvino_stateful_enabled() &&
-           !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_FUSED_RECURRENCE");
+    return (ggml_openvino_is_gpu() || ggml_openvino_get_device_name() == "CPU") &&
+           !ggml_openvino_is_static() && !ggml_openvino_stateful_enabled();
 }
 
 static bool is_replay_input_store(const ggml_tensor * op) {
@@ -176,7 +180,7 @@ static bool is_replay_input_store(const ggml_tensor * op) {
     }
     const auto dst = op->src[1];
     const auto base = dst->src[0];
-    // Pending prefixes keep the full bank row stride; the complete replay fusion owns this store.
+    // Pending prefixes keep the bank row stride. The compact replay group handles this store.
     return base && base->op == GGML_OP_RESHAPE && base->src[0] == op->view_src &&
            dst->ne[0] <= base->ne[0] && dst->ne[1] == base->ne[1] && dst->ne[2] <= base->ne[2] &&
            dst->nb[0] == base->nb[0] && dst->nb[1] == base->nb[1] && dst->nb[2] == base->nb[2] && dst->nb[3] == base->nb[3];
@@ -201,8 +205,7 @@ static bool cpy_output_view_is_supported(const ggml_tensor * op) {
     }
 
     return ggml_nbytes(op) == 0 || ggml_is_contiguous(op) || GgmlOvDecoder::is_conv_state_writeback(op) ||
-           GgmlOvDecoder::is_gdn_snapshot_writeback(op) || GgmlOvDecoder::is_ssm_state_writeback(op) ||
-           is_replay_input_store(op);
+           GgmlOvDecoder::is_gdn_snapshot_writeback(op) || GgmlOvDecoder::is_ssm_state_writeback(op) || is_replay_input_store(op);
 }
 
 // SET_ROWS writes whole rows of a contiguous destination. Other destination views (e.g. a permuted view of a
@@ -219,10 +222,7 @@ static bool mul_mat_id_requires_large_tmp(const ggml_tensor * op) {
         return true;
     }
 
-    // The MXFP4 MUL_MAT_ID translation (translate_mul_mat_id_mxfp4 in mul_mat_id.cpp)
-    // materializes selected expert weights with shape [n_tokens, n_used, rows, k]. Skip cases that
-    // would create a very large temporary and let the scheduler fall back instead. Every other weight
-    // type goes through GatherMatmul, which never materializes this temporary.
+    // The MXFP4 MUL_MAT_ID translation (translate_mul_mat_id_mxfp4 in mul_mat_id.cpp) materializes selected expert weights with shape [n_tokens, n_used, rows, k]. Skip cases that would create a very large temporary and let the scheduler fall back instead. Every other weight type goes through GatherMatmul, which never materializes this temporary.
     size_t tmp_elems = 1;
     if (!checked_mul_size(tmp_elems, static_cast<size_t>(ids->ne[1]), tmp_elems) ||
         !checked_mul_size(tmp_elems, static_cast<size_t>(ids->ne[0]), tmp_elems) ||
@@ -244,19 +244,11 @@ static bool tensor_name_starts_with(const ggml_tensor * tensor, const char * pre
     return tensor != nullptr && strncmp(tensor->name, prefix, strlen(prefix)) == 0;
 }
 
-// The GPU plugin of OpenVINO 2026.5 computes some convolutions wrongly when the kernel is a runtime input, as in
-// test-backend-ops: CONV_TRANSPOSE_1D and CONV_TRANSPOSE_2D with stride 1, and CONV_2D with a 1x1 f16 kernel and
-// padding. 2026.4 computes them right. Such ops run on another backend. Remove this check once a fixed OpenVINO
-// release is pinned.
+// The GPU plugin computes some convolutions wrongly when the kernel is a runtime input, as in test-backend-ops:
+// CONV_TRANSPOSE_1D and CONV_TRANSPOSE_2D with stride 1, and CONV_2D with a 1x1 f16 kernel and padding. Such ops run
+// on another backend. Remove this check once a fixed OpenVINO release is pinned.
 static bool gpu_has_conv_defect() {
-    static const bool affected_version = [] {
-        const char * build = ov::get_openvino_version().buildNumber;
-        int major = 0;
-        int minor = 0;
-        return build != nullptr && std::sscanf(build, "%d.%d", &major, &minor) == 2 &&
-               (major > 2026 || (major == 2026 && minor >= 5));
-    }();
-    return affected_version && ggml_openvino_is_gpu();
+    return ggml_openvino_is_gpu();
 }
 
 static bool is_msa_block_mask_expansion(const ggml_tensor * op) {
@@ -315,6 +307,15 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                            ", nb[2]=" + (op->src[0] != nullptr ? std::to_string(op->src[0]->nb[2]) : "null") +
                            ", nb[3]=" + (op->src[0] != nullptr ? std::to_string(op->src[0]->nb[3]) : "null")};
         }
+        // The translation writes src1 as one run at the offset, so the destination view must be contiguous.
+        const size_t view_nb[GGML_MAX_DIMS] = {ggml_type_size(op->type), nb1, nb2, nb3};
+        size_t run = ggml_type_size(op->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (op->src[1]->ne[d] > 1 && view_nb[d] != run) {
+                return {false, "SET into a non-contiguous destination view is not supported"};
+            }
+            run *= op->src[1]->ne[d];
+        }
         break;
     }
     case GGML_OP_GET_ROWS:
@@ -348,12 +349,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                                  op->src[0]->type == GGML_TYPE_Q4_1 || op->src[0]->type == GGML_TYPE_Q5_1 ||
                                  op->src[0]->type == GGML_TYPE_Q3_K || op->src[0]->type == GGML_TYPE_IQ4_XS ||
                                  op->src[0]->type == GGML_TYPE_IQ3_XXS || op->src[0]->type == GGML_TYPE_IQ3_S)) {
-            // These are all f16-arithmetic dequant rounding errors that intermittently exceed the
-            // tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp
-            // make_int8_weights/make_int4_weights: dequant is done in f16, not f32, to keep the
-            // Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed
-            // for the shared non-test code paths). Q3_K, IQ4_XS, IQ3_XXS and IQ3_S also fold d and the integer
-            // group scale into one f16 scale per group, which rounds it by up to 2^-11.
+            // These are all f16-arithmetic dequant rounding errors that intermittently exceed the tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp make_int_weights: dequant is done in f16, not f32, to keep the Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed for the shared non-test code paths). Q3_K, IQ4_XS, IQ3_XXS and IQ3_S also fold d and the integer group scale into one f16 scale per group, which rounds it by up to 2^-11.
             return {false, "GET_ROWS/SET_ROWS with ne[0] == 256 and type " + std::string(ggml_type_name(op->src[0]->type)) +
                            " rejected due to f16-arithmetic dequant rounding errors that intermittently exceed 1e-7 NMSE threshold"};
         }
@@ -531,8 +527,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_npu() && (op->src[0]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_BF16)) {
             return {false, "CPY with BF16 is not supported on NPU"};
         }
-        // CPY to a quantized destination (e.g. f32 -> q4_0) is numerically unstable with OpenVINO backend. A K shift
-        // writes a quantized KV cache back in the ggml block layout.
+        // CPY to a quantized destination (e.g. f32 -> q4_0) is numerically unstable with OpenVINO backend. A K shift writes a quantized KV cache back in the ggml block layout.
         if (ggml_is_quantized(op->type) && !is_quantized_kv_tensor(op)) {
             return {false, "CPY to quantized destination (e.g. f32 -> q4_0) is numerically unstable"};
         }
@@ -550,6 +545,14 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         if (!cpy_output_view_is_supported(op)) {
             return {false, "CPY with non-contiguous output view is not supported"};
+        }
+        // The GPU plugin computes an f32 MatMul in f16 unless it asks for F32 precision, so a mat-vec of f32 activations
+        // copied into a plain buffer at an offset exceeds the 1e-7 NMSE threshold of the op test about half of the time
+        if (ggml_openvino_is_gpu() && op->src[0]->op == GGML_OP_MUL_MAT && op->src[0]->ne[1] == 1 &&
+            op->src[0]->src[0]->type == GGML_TYPE_F32 && ggml_prec_get_src(op->src[0], 1) != GGML_PREC_F32 &&
+            op->view_src != nullptr && op->view_src->op == GGML_OP_NONE && op->view_offs != 0 &&
+            strncmp(op->view_src->name, "cache_", strlen("cache_")) != 0) {
+            return {false, "CPY of an f32 mat-vec into an offset view of a plain buffer is not supported on GPU"};
         }
         break;
     }
@@ -589,6 +592,11 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             (op->src[0]->buffer == nullptr || ggml_openvino_getenv_int("GGML_OPENVINO_FORCE_STATIC"))) {
             return {false, "MUL_MAT with batched quantized src[0] and static shapes on GPU is not supported"};
         }
+        // Batched MXFP4 weights (one matrix per batch) give wrong results on the CPU plugin
+        if (!ggml_openvino_is_gpu() && op->src[0]->type == GGML_TYPE_MXFP4 &&
+            (op->src[0]->ne[2] > 1 || op->src[0]->ne[3] > 1)) {
+            return {false, "MUL_MAT with batched MXFP4 src[0] is not supported on " + ggml_openvino_get_device_name()};
+        }
         if (op->src[0]->ne[3] != op->src[1]->ne[3] && op->src[0]->ne[3] != 1 && op->src[1]->ne[3] != 1) {
             return {false, "MUL_MAT with incompatible broadcast on ne[3]: src0->ne[3]=" + std::to_string(op->src[0]->ne[3]) +
                            ", src1->ne[3]=" + std::to_string(op->src[1]->ne[3])};
@@ -611,6 +619,12 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_BF16) {
             return {false, "MUL_MAT_ID with a BF16 src1 is not supported"};
         }
+        // src1 has one row per token or one row per used expert; ggml also allows a divisor of n_used
+        if (op->src[1] != nullptr && op->src[2] != nullptr && op->src[1]->ne[1] != 1 &&
+            op->src[1]->ne[1] != op->src[2]->ne[0]) {
+            return {false, "MUL_MAT_ID with src1 ne[1]=" + std::to_string(op->src[1]->ne[1]) +
+                           " other than 1 or n_used=" + std::to_string(op->src[2]->ne[0]) + " is not supported"};
+        }
         // The GPU plugin's GatherMatmul returns wrong values for the layouts test-backend-ops
         // produces: it builds a rank-4 input layout ([n_used, n_tokens, k, 1]) instead of rank 3
         // and the kernel misreads it, silently returning garbage (NMSE ~86) rather than asserting.
@@ -620,10 +634,10 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_gpu() && op->src[0] != nullptr && op->src[0]->buffer == nullptr) {
             return {false, "MUL_MAT_ID with unbound expert tensors on GPU is not supported"};
         }
-        // Only raw-block MXFP4 still needs the large-temporary guard; every other quantized type goes through
-        // GatherMatmul, which never materializes the selected expert weights.
+        // Only raw-block MXFP4 still needs the large-temporary guard; every other quantized type goes through GatherMatmul, which never materializes the selected expert weights.
         if (!ggml_openvino_mxfp4_gather_matmul_enabled() && ggml_openvino_is_gpu() && op->src[0] != nullptr &&
-            op->src[0]->type == GGML_TYPE_MXFP4 && mul_mat_id_requires_large_tmp(op)) {
+            op->src[0]->type == GGML_TYPE_MXFP4 && !ggml_openvino_mxfp4_experts_as_i4(op->src[0]) &&
+            mul_mat_id_requires_large_tmp(op)) {
             return {false, "MUL_MAT_ID with MXFP4 weights requires large temporary on GPU"};
         }
         break;
@@ -659,17 +673,15 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_GATED_DELTA_NET: {
-        // enable after https://github.com/openvinotoolkit/openvino/pull/35917 is included in OV release
-        // return true;
-        // if (ggml_openvino_is_gpu() && op->src[0]->ne[2] > 1) {
-        //     // CVS-186471
-        //     return true;
-        // }
         const char * reason = nullptr;
         // a VIEW of the PERMUTE (v with padded heads) is still a permuted v
         const ggml_tensor * v_src = op->src[2]->op == GGML_OP_VIEW ? op->src[2]->src[0] : op->src[2];
         if (v_src->op == GGML_OP_PERMUTE) {
             reason = "GATED_DELTA_NET with PERMUTE src2 is not supported";
+        } else if (const char * frontend_reason = ov_frontend_gdn_unsupported_reason(op)) {
+            reason = frontend_reason;
+        } else if (op->src[3]->ne[0] != 1 && ggml_openvino_is_static()) {
+            reason = "GATED_DELTA_NET with a per-key gate requires dynamic execution";
         } else if (op->op_params[0] > 1) {
             if (ggml_openvino_is_static()) {
                 reason = "GATED_DELTA_NET snapshots require dynamic execution";
@@ -692,14 +704,11 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             bool banks = true;
             for (int port : {5, 6, 7, 8}) {
                 const auto * source = op->src[port];
-                while (source && (source->op == GGML_OP_VIEW || source->op == GGML_OP_RESHAPE ||
-                                  source->op == GGML_OP_GET_ROWS)) {
-                    source = source->src[0];
-                }
+                while (source && (source->op == GGML_OP_VIEW || source->op == GGML_OP_RESHAPE || source->op == GGML_OP_GET_ROWS)) source = source->src[0];
                 banks &= GgmlOvDecoder::is_recurrent_cache(source);
             }
             if (!banks || !supports_replay_cache_banks()) {
-                return {false, "GATED_DELTA_NET replay requires the dynamic stateless GPU cache-bank translation"};
+                return {false, "GATED_DELTA_NET replay requires the dynamic stateless CPU or GPU cache-bank translation"};
             }
         }
         break;
@@ -844,6 +853,42 @@ static bool has_overlapping_rows(const ggml_tensor * t) {
     return false;
 }
 
+// ggml_is_permuted also compares the strides of dims with one or zero elements, which can have any value
+static bool has_permuted_axes(const ggml_tensor * t) {
+    size_t prev_nb = 0;
+    for (int d = 0; d < GGML_MAX_DIMS; d++) {
+        if (t->ne[d] > 1) {
+            if (t->nb[d] < prev_nb) {
+                return true;
+            }
+            prev_nb = t->nb[d];
+        }
+    }
+    return false;
+}
+
+// OV keeps the result of an op in logical order, also when ggml writes it in place into a permuted tensor. A VIEW of
+// such a result whose axes are not axes of the result reads ggml's memory order, which OV does not have.
+static bool is_view_of_permuted_memory(const ggml_tensor * t) {
+    const ggml_tensor * src = t->op == GGML_OP_VIEW ? t->src[0] : nullptr;
+    if (src == nullptr || !has_permuted_axes(src)) {
+        return false;
+    }
+    for (int d = 0; d < GGML_MAX_DIMS; d++) {
+        if (t->ne[d] <= 1) {
+            continue;
+        }
+        bool found = false;
+        for (int s = 0; s < GGML_MAX_DIMS && !found; s++) {
+            found = src->nb[s] == t->nb[d] && src->ne[s] >= t->ne[d];
+        }
+        if (!found) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ggml_openvino_op_support ggml_openvino_op_supported(const ggml_tensor * op) {
     // The write-back of GATED_DELTA_NET rollback snapshots stores into the recurrent cache in this backend's buffer,
     // so it always runs here. When the GDN that produces the snapshots falls back to ggml, the write-back reads the
@@ -865,12 +910,16 @@ ggml_openvino_op_support ggml_openvino_op_supported(const ggml_tensor * op) {
 
     switch (op->op) {
     case GGML_OP_UNARY: {
-        // OV GPU matches ggml, CPU fails some tests
-        if (op->type == GGML_TYPE_F32 && ggml_get_unary_op(op) == GGML_UNARY_OP_EXP && !ggml_openvino_is_gpu()) {
-            return {false, "UNARY_EXP with F32 type is not supported on " + ggml_openvino_get_device_name()};
+        // OV GPU matches ggml, CPU fails some tests. A CPU with bf16 math returns inf near the bf16 maximum.
+        const bool exp_type = op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16;
+        if (exp_type && ggml_get_unary_op(op) == GGML_UNARY_OP_EXP && !ggml_openvino_is_gpu()) {
+            return {false, "UNARY_EXP with " + std::string(ggml_type_name(op->type)) + " type is not supported on " +
+                           ggml_openvino_get_device_name()};
         }
-        if (op->type == GGML_TYPE_F32 && ggml_get_unary_op(op) == GGML_UNARY_OP_EXPM1) {
-            return {false, "UNARY_EXPM1 with F32 type is not supported"};
+        if (ggml_get_unary_op(op) == GGML_UNARY_OP_EXPM1 &&
+            (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_BF16 && !ggml_openvino_is_gpu()))) {
+            return {false, "UNARY_EXPM1 with " + std::string(ggml_type_name(op->type)) + " type is not supported on " +
+                           ggml_openvino_get_device_name()};
         }
         // The result is copied back densely, so an in-place UNARY on a strided view would be written wrongly.
         if (op->view_src != nullptr && !ggml_is_contiguous(op)) {
@@ -889,22 +938,33 @@ ggml_openvino_op_support ggml_openvino_op_supported(const ggml_tensor * op) {
         break;
     }
 
-    if (auto types = ggml_openvino_supports_op_types(op); !types.is_supported) {
-        return types;
+    if (!ggml_openvino_supports_type(op->type)) {
+        return {false, "tensor type " + std::string(ggml_type_name(op->type)) + " is not supported"};
+    }
+    // OV writes a result in logical order, so it can't run an op that ggml computes in place into a permuted tensor.
+    // CPY and SET_ROWS have their own destination view checks.
+    if (op->view_src != nullptr && has_permuted_axes(op) && !ggml_op_is_empty(op->op) && op->op != GGML_OP_CPY &&
+        op->op != GGML_OP_SET_ROWS) {
+        return {false, "an in-place write into a permuted tensor is not supported"};
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         auto * src = op->src[i];
         if (src == nullptr) {
             break;
         }
+        if (!ggml_openvino_supports_type(src->type)) {
+            return {false, "src[" + std::to_string(i) + "] type " + std::string(ggml_type_name(src->type)) + " is not supported"};
+        }
         if (!ggml_openvino_has_strides_on_element_grid(src) && !ov_frontend_supports_off_grid_src(op, i)) {
             return {false, "src[" + std::to_string(i) + "] strides are not multiples of each other"};
         }
-        if (has_overlapping_rows(src)) {
+        if (has_overlapping_rows(src) && !ov_frontend_supports_overlapping_rows_src(op, i)) {
             return {false, "src[" + std::to_string(i) + "] is a view with overlapping rows"};
         }
-        // SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones; with `-fa off` MUL_MAT would
-        // read the quantized K cache directly. A K shift casts the whole cache to f32 and copies it back (CPY).
+        if (is_view_of_permuted_memory(src)) {
+            return {false, "src[" + std::to_string(i) + "] is a view of the memory of a permuted tensor"};
+        }
+        // SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones; with `-fa off` MUL_MAT would read the quantized K cache directly. A K shift casts the whole cache to f32 and copies it back (CPY).
         const bool is_quantized_kv = is_quantized_kv_tensor(src);
         if (is_quantized_kv &&
             (ggml_openvino_is_static() || ggml_openvino_stateful_enabled() ||

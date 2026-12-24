@@ -377,6 +377,9 @@ struct ggml_backend_openvino_buffer_context {
     // memory is never touched, so it stays demand-zero and non-resident.
     bool kv_on_demand = false;
 
+    // Lazy buffer in demand-zero memory with the spill on: init_tensor moves it to a spill file when it holds the weights.
+    bool spill_if_weights = false;
+
     // Wrapping of the buffer
     std::shared_ptr<ov::Tensor> ov_buffer;
 
@@ -406,12 +409,18 @@ struct ggml_backend_openvino_buffer_context {
 
     bool allocate_remote_usm_buffer(const std::string & device_name) {
         GGML_ASSERT(ggml_openvino_is_gpu());
-        auto remote_context = ggml_openvino_get_remote_context(device_name);
-        auto gpu_context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
-        ov::intel_gpu::ocl::USMTensor usm_tensor =
-            gpu_context.create_usm_device_tensor(ov::element::u8, ov::Shape{size});
-        data = usm_tensor.get();
-        ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
+        try {
+            auto remote_context = ggml_openvino_get_remote_context(device_name);
+            auto gpu_context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
+            ov::intel_gpu::ocl::USMTensor usm_tensor =
+                gpu_context.create_usm_device_tensor(ov::element::u8, ov::Shape{size});
+            data = usm_tensor.get();
+            ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
+        } catch (const std::exception & e) {
+            GGML_LOG_ERROR("%s: failed to allocate %zu bytes of GPU memory: %s\n", __func__, size, e.what());
+            data = nullptr;
+            return false;
+        }
         return true;
     }
 
@@ -486,7 +495,7 @@ struct ggml_backend_openvino_buffer_context {
         // In strict warm-mmap mode the model weights are supplied via buffer_from_host_ptr, so every alloc_buffer here is graph scratch / KV. The large prefill compute buffer is never touched on the host by the on-device fused OV model, yet an L0 host tensor commits/zeroes it eagerly (fully resident). For such large buffers, reserve demand-zero pages instead (no L0, no memset) so they stay non-resident. KV and small I/O buffers keep the L0 host tensor for zero-copy import (decode throughput).
         const bool strict_mmap = device_name == OPENVINO_NPU_DEVICE_NAME && ggml_openvino_self_contained_mmap_enabled();
         const double spill = ggml_openvino_spill_fraction();
-        // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode they go lazy (spill file when the spill is on, else demand-zero pages); on Windows NPU with the spill on they take the spill file. The buffer usage is not known at allocation, so this is any buffer of that size: the weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
+        // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode, and on Windows NPU with the spill on. They go lazy: demand-zero pages, and init_tensor moves a buffer that holds the weights to the spill file when the spill is on. The buffer usage is not known at allocation, so this is any buffer of that size: the weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
         const size_t lazy_host_threshold = ggml_openvino_lazy_host_threshold_bytes();
         bool spill_big = false;
 #ifdef _WIN32
@@ -495,6 +504,11 @@ struct ggml_backend_openvino_buffer_context {
         const bool lazy_host_alloc = lazy || ((strict_mmap || spill_big) && size >= lazy_host_threshold);
 
         if (try_allocate_npu_l0_host_buffer(lazy_host_alloc)) {
+            return true;
+        }
+
+        if (lazy_host_alloc && !lazy && allocate_anonymous_buffer()) {
+            spill_if_weights = spill > 0;
             return true;
         }
 
@@ -1289,13 +1303,14 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
     }
 
     // NPU weights: the compiled models hold their own copy, so the host copy needs no Level Zero memory. Plain memory
-    // can be released after the compile (GGML_OPENVINO_RELEASE_WEIGHTS). The buffer usage is set only after the
-    // allocation, so the first tensor decides by its name.
+    // can be released after the compile (GGML_OPENVINO_RELEASE_WEIGHTS). A lazy buffer takes the spill file only for the
+    // weights. The buffer usage is set only after the allocation, so the first tensor decides by its name.
     const size_t name_len = strlen(tensor->name);
     const bool is_weight_name = (name_len > 7 && strcmp(tensor->name + name_len - 7, ".weight") == 0) ||
                                 (name_len > 5 && strcmp(tensor->name + name_len - 5, ".bias") == 0);
-    if (is_weight_name && tensor->op == GGML_OP_NONE && tensor->view_src == nullptr && ctx->l0_host &&
-        ggml_openvino_npu_release_weights_enabled() && tensor->data == ctx->data && ctx->tensor_extras.empty()) {
+    if (is_weight_name && tensor->op == GGML_OP_NONE && tensor->view_src == nullptr &&
+        ((ctx->l0_host && ggml_openvino_npu_release_weights_enabled()) || ctx->spill_if_weights) &&
+        tensor->data == ctx->data && ctx->tensor_extras.empty()) {
         if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, false, true)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
@@ -2026,6 +2041,7 @@ static void ggml_backend_openvino_free(ggml_backend_t backend) {
         std::lock_guard<std::mutex> cache_lock(cache->mutex);
         if (--cache->backend_count == 0) {
             cache->graphs.clear();
+            GgmlOvDecoder::clear_nonov_weight_cache();
             std::lock_guard<std::mutex> fingerprints_lock(g_fallback_fingerprints_mutex);
             g_fallback_fingerprints.clear();
         }
@@ -2376,36 +2392,21 @@ bool ggml_openvino_supports_quantized_src(const ggml_tensor * op, int i) {
     // a 3-D expert weight table of MUL_MAT_ID
     const bool is_3d_moe_expert =
         op->op == GGML_OP_MUL_MAT_ID && i == 0 && (src->type == GGML_TYPE_MXFP4 || src->ne[3] == 1);
-    // one weight matrix per activation batch, e.g. MLA's per-head attn_k_b / attn_v_b (a batched MatMul). Not MXFP4:
-    // a 3-D MXFP4 tensor is stored in the packed layout that only MUL_MAT_ID reads.
-    const bool is_3d_batched_weight = op->op == GGML_OP_MUL_MAT && i == 0 && src->type != GGML_TYPE_MXFP4 &&
-                                      src->ne[3] == 1 &&
+    // one weight matrix per activation batch, e.g. MLA's per-head attn_k_b / attn_v_b (a batched MatMul)
+    const bool is_3d_batched_weight = op->op == GGML_OP_MUL_MAT && i == 0 && src->ne[3] == 1 &&
                                       op->src[1]->ne[2] == src->ne[2] && op->src[1]->ne[3] == 1;
     return is_3d_moe_expert || is_3d_batched_weight;
 }
 
 // The tensor types this backend accepts, for an op and its sources.
-ggml_openvino_op_support ggml_openvino_supports_op_types(const ggml_tensor * op) {
+bool ggml_openvino_supports_type(ggml_type type) {
     static std::unordered_set<ggml_type> supported_types{
         GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_I64,   GGML_TYPE_I32,
         GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0,  GGML_TYPE_Q5_1,
         GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_Q2_0,
         GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S};
 
-    if (supported_types.find(op->type) == supported_types.end()) {
-        return {false, "tensor type " + std::string(ggml_type_name(op->type)) + " is not supported"};
-    }
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        auto * src = op->src[i];
-        if (src == nullptr) {
-            break;
-        }
-        if (supported_types.find(src->type) == supported_types.end()) {
-            return {false, "src[" + std::to_string(i) + "] type " + std::string(ggml_type_name(src->type)) +
-                               " is not supported"};
-        }
-    }
-    return {true, ""};
+    return supported_types.count(type) != 0;
 }
 
 static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(ggml_backend_dev_t dev, const ggml_tensor * op) {
@@ -2606,18 +2607,86 @@ static ggml_backend_dev_t ggml_backend_openvino_reg_get_device(ggml_backend_reg_
     return ctx->devices[index];
 }
 
+// -sm tensor all-reduce. graph_compute is blocking, so the partial results are ready. Sum them on the host and write the sum to each device.
+// The generic all-reduce of the meta backend runs 1-op graphs instead, and each of them compiles a new model.
+struct ggml_openvino_comm_context {
+    std::vector<ggml_backend_t> backends;
+    std::vector<float> sum;
+    std::vector<float> part;
+};
+
+static void * ggml_backend_openvino_comm_init(ggml_backend_t * backends, size_t n_backends) {
+    for (size_t i = 0; i < n_backends; i++) {
+        if (!ggml_backend_is_openvino(backends[i])) {
+            return nullptr;
+        }
+    }
+    auto * comm = new ggml_openvino_comm_context;
+    comm->backends.assign(backends, backends + n_backends);
+    return comm;
+}
+
+static void ggml_backend_openvino_comm_free(void * comm_ctx) {
+    delete (ggml_openvino_comm_context *) comm_ctx;
+}
+
+static bool ggml_backend_openvino_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tensors) {
+    auto * comm = (ggml_openvino_comm_context *) comm_ctx;
+    const size_t n = comm->backends.size();
+    const int64_t ne = ggml_nelements(tensors[0]);
+    for (size_t i = 0; i < n; i++) {
+        const ggml_tensor * t = tensors[i];
+        if (t->type != GGML_TYPE_F32 || ggml_nelements(t) != ne || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    const size_t nbytes = ggml_nbytes(tensors[0]);
+    comm->sum.assign(ne, 0.0f);
+    comm->part.resize(ne);
+    for (size_t i = 0; i < n; i++) {
+        // A node of a device with a zero-size slice is not computed. Its part is zero.
+        if (!(tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        ggml_backend_tensor_get(tensors[i], comm->part.data(), 0, nbytes);
+        for (int64_t k = 0; k < ne; k++) {
+            comm->sum[k] += comm->part[k];
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        ggml_backend_tensor_set(tensors[i], comm->sum.data(), 0, nbytes);
+    }
+    return true;
+}
+
+static void * ggml_backend_openvino_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_comm_init") == 0) {
+        return (void *) ggml_backend_openvino_comm_init;
+    }
+    if (strcmp(name, "ggml_backend_comm_free") == 0) {
+        return (void *) ggml_backend_openvino_comm_free;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+        return (void *) ggml_backend_openvino_comm_allreduce_tensor;
+    }
+    return nullptr;
+}
+
 static const struct ggml_backend_reg_i ggml_backend_openvino_reg_interface = {
     /* .get_name         = */ ggml_backend_openvino_reg_get_name,
     /* .get_device_count = */ ggml_backend_openvino_reg_get_device_count,
     /* .get_device       = */ ggml_backend_openvino_reg_get_device,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_openvino_reg_get_proc_address,
 };
 
 static void ggml_openvino_init() {
     // Initialize device config singleton from env var
     ggml_openvino_init_device_config();
-    GGML_LOG_INFO("OpenVINO: using device %s, %s frontend\n", ggml_openvino_get_device_name().c_str(),
-                  ov_frontend_name());
+    GGML_LOG_INFO("OpenVINO: using device %s\n", ggml_openvino_get_device_name().c_str());
+#ifdef GGML_OPENVINO_GGUF_FRONTEND
+    GGML_LOG_INFO("OpenVINO: converting graphs with the %s frontend\n", ov_frontend_name());
+#endif
 }
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_openvino_reg(void) {

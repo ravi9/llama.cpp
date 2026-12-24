@@ -159,6 +159,8 @@ public:
 
     int get_ssm_state_size() const override { return GgmlOvDecoder::get_ssm_state_size(); }
 
+    int get_ctx_size() const override { return GgmlOvDecoder::get_ctx_size(); }
+
     // GgmlDecoder's pure virtual; forwards to (and hides) the core function of the same name
     std::map<std::string, std::string> get_kv_param_res_names() const override;
 
@@ -189,6 +191,8 @@ protected:
     int compute_op_case(const ggml_tensor * node) const override;
 
     void on_model_inputs_computed() override;
+
+    bool is_cpy_buffer_writeback(const NodeInfo & info) const override;
 
 private:
     bool is_gdn_out_prescaled(const ggml_tensor * gdn) const;

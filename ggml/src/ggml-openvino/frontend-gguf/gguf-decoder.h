@@ -98,6 +98,8 @@ public:
         return is_external_view(m_cgraph, tensor, m_naive);
     }
 
+    bool binds_view_extra_by_shape() const override { return true; }
+
     // Clears a single-slot recurrent cache that the graph resets; the frontend has no runtime reset input for it.
     void before_infer(ggml_cgraph * cgraph) const override;
 

@@ -5,6 +5,7 @@
 #include "input_model.h"
 #include "legacy-decoder.h"
 #include "paged_gdn_fusion.h"
+#include "recurrent_state_rows.h"
 
 #include <memory>
 
@@ -45,8 +46,23 @@ bool ov_frontend_kv_windows() {
     return true;
 }
 
-void ov_frontend_prepare_infer(const GgmlOvDecoder & decoder) {
-    ov::frontend::ggml::prepare_paged_gdn_banks(decoder);
+bool ov_frontend_stateful_kv_by_tokens() {
+    // The stateful KV length grows by inp_pos->ne[0].
+    return false;
+}
+
+int64_t ov_frontend_compact_recurrent_slot_begin(const GgmlOvDecoder & decoder) {
+    return ov::frontend::ggml::compact_recurrent_slot_begin(decoder);
+}
+
+ov::frontend::ggml::PagedGdnBanks ov_frontend_paged_gdn_banks(const GgmlOvDecoder & decoder,
+                                                              const std::vector<std::string> & inputs,
+                                                              const std::vector<std::string> & outputs) {
+    return ov::frontend::ggml::get_paged_gdn_banks(decoder, inputs, outputs);
+}
+
+void ov_frontend_prepare_paged_gdn_banks(const GgmlOvDecoder & decoder, const std::vector<std::string> & banks) {
+    ov::frontend::ggml::prepare_paged_gdn_banks(decoder, banks);
 }
 
 const char * ov_frontend_name() {

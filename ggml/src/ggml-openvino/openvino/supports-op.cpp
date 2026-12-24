@@ -44,6 +44,51 @@ static bool is_row_span_view(const ggml_tensor * t) {
     return t->view_offs % es == 0 && t->view_offs / es + span <= (size_t) src->ne[0];
 }
 
+// A 1D sliding-window VIEW (e.g. gemma4a chunked K/V blocks): expands one contiguous source axis into
+// [window_size, n_windows] with step < window_size. process_view_input_new translates it with Slice, Reshape and Concat.
+static bool is_sliding_window_view(const ggml_tensor * t) {
+    if (ggml_openvino_stateful_enabled()) {
+        return false;
+    }
+    const ggml_tensor * src = t->op == GGML_OP_VIEW ? t->src[0] : nullptr;
+    if (src == nullptr || src->op == GGML_OP_VIEW || !ggml_is_contiguous(src) ||
+        t->type != src->type || ggml_is_quantized(t->type)) {
+        return false;
+    }
+    for (int w = 0; w < GGML_MAX_DIMS - 1; ++w) {
+        if (t->ne[w + 1] <= 1 || src->ne[w + 1] != 1 || t->ne[w] <= 0 || src->nb[w] == 0) {
+            continue;
+        }
+        if (t->nb[w] != src->nb[w] || t->nb[w + 1] == 0 || t->nb[w + 1] % src->nb[w] != 0) {
+            continue;
+        }
+        const size_t step = t->nb[w + 1] / src->nb[w];
+        if (step >= static_cast<size_t>(t->ne[w])) {
+            continue;
+        }
+        bool dims_ok = true;
+        for (int d = 0; d < w && dims_ok; ++d) {
+            dims_ok = (t->ne[d] == src->ne[d] && t->nb[d] == src->nb[d]);
+        }
+        for (int d = w + 2; d < GGML_MAX_DIMS && dims_ok; ++d) {
+            dims_ok = (t->ne[d] == 1 && src->ne[d] == 1);
+        }
+        if (!dims_ok || t->view_offs < src->view_offs) {
+            continue;
+        }
+        const size_t rel_offs = t->view_offs - src->view_offs;
+        if (rel_offs % src->nb[w] != 0) {
+            continue;
+        }
+        const size_t start = rel_offs / src->nb[w];
+        if (start + static_cast<size_t>(t->ne[w + 1] - 1) * step + static_cast<size_t>(t->ne[w]) <=
+            static_cast<size_t>(src->ne[w])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
     // derive supported op sets from the op_table map, keys in
     // the map use the full macro name (e.g. "GGML_OP_ADD"), while
@@ -101,23 +146,23 @@ ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
         }
         break;
     }
-
-    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[3]->ne[0] != 1 &&
-        (op->op_params[0] > 1 || ggml_openvino_gdn_native_state_enabled()) &&
-        !ov::frontend::ggml::op::gdn_per_key_gate_supported()) {
-        const char * reason =
-            "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate "
-            "for state snapshots or the native state layout";
-        if (ggml_openvino_gdn_native_state_enabled()) {
-            // the CPU fallback reads the state in the ggml layout and would silently corrupt it
-            GGML_ABORT("ggml-openvino: GGML_OPENVINO_GDN_NATIVE_STATE is set, but %s", reason);
-        }
-        return {false, reason};
-    }
     return {true, ""};
+}
+
+const char * ov_frontend_gdn_unsupported_reason(const ggml_tensor * op) {
+    if (op->src[3]->ne[0] != 1 && (op->op_params[0] > 1 || ggml_openvino_gdn_native_state_enabled()) &&
+        !ov::frontend::ggml::op::gdn_per_key_gate_supported()) {
+        return "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate for state "
+               "snapshots or the native state layout";
+    }
+    return nullptr;
 }
 
 bool ov_frontend_supports_off_grid_src(const ggml_tensor * op, int i) {
     return is_row_span_view(op->src[i]) || (i == 1 && GgmlOvDecoder::is_gdn_snapshot_writeback(op)) ||
            (i == 2 && GgmlOvDecoder::is_conv_state_snapshot_writeback(op));
+}
+
+bool ov_frontend_supports_overlapping_rows_src(const ggml_tensor * op, int i) {
+    return is_sliding_window_view(op->src[i]);
 }

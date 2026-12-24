@@ -1,5 +1,6 @@
 #include "../frontend.h"
 #include "../ggml-openvino-extra.h"
+#include "ggml-openvino.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 #include "gguf-decoder.h"
@@ -7,9 +8,9 @@
 #include <string>
 #include <unordered_set>
 
-// The OpenVINO GGUF frontend's part of supports_op(): the ggml ops it translates, and only the variants that would
-// crash. The rules shared by both frontends are in ../supports-op.cpp; any other variant the frontend does not convert
-// fails at graph conversion instead of being reported unsupported.
+// The OpenVINO GGUF frontend's part of supports_op(): the ggml ops it translates, minus the variants it converts
+// wrongly or not at all. The rules shared by both frontends are in ../supports-op.cpp. A variant not rejected here that
+// the frontend can't convert fails at graph conversion, so add it here when one is found.
 
 ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
     // ggml operations the OpenVINO GGUF frontend translates; keep in step with the frontend's op table
@@ -24,7 +25,7 @@ ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
         "GGML_OP_MUL", "GGML_OP_MUL_MAT",
         "GGML_OP_MUL_MAT_ID", "GGML_OP_NORM", "GGML_OP_PAD", "GGML_OP_PERMUTE", "GGML_OP_POOL_2D", "GGML_OP_REPEAT",
         "GGML_OP_RESHAPE", "GGML_OP_RMS_NORM", "GGML_OP_ROLL", "GGML_OP_ROPE", "GGML_OP_SCALE", "GGML_OP_SET",
-        "GGML_OP_SET_ROWS", "GGML_OP_SIN", "GGML_OP_SOFT_MAX", "GGML_OP_SOLVE_TRI", "GGML_OP_SQR", "GGML_OP_SQRT",
+        "GGML_OP_SET_ROWS", "GGML_OP_SIN", "GGML_OP_SOFT_MAX", "GGML_OP_SQR", "GGML_OP_SQRT",
         "GGML_OP_SSM_CONV", "GGML_OP_SSM_SCAN", "GGML_OP_SUB", "GGML_OP_SUM", "GGML_OP_SUM_ROWS", "GGML_OP_TOP_K",
         "GGML_OP_TRANSPOSE", "GGML_OP_TRI", "GGML_OP_UPSCALE", "GGML_OP_VIEW",
         "GGML_UNARY_OP_ELU", "GGML_UNARY_OP_EXP", "GGML_UNARY_OP_EXPM1", "GGML_UNARY_OP_GELU", "GGML_UNARY_OP_GELU_ERF",
@@ -42,19 +43,23 @@ ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
     }
 
     // A q8_0 / q4_0 KV cache is read and written in the ggml block layout (i8 rows), which only the GGML frontend
-    // translates (SET_ROWS quantizes, the KV PERMUTE dequantizes). The cache lives in this backend's buffer, so no
-    // other backend can run the ops that touch it: stop with the reason instead of the scheduler's generic abort
-    // (the frontend would otherwise read the quantized bytes as i8 values).
+    // translates (SET_ROWS quantizes, the KV PERMUTE dequantizes). If the cache is in this backend's buffer, no other
+    // backend can run the ops that touch it: stop with the reason instead of the scheduler's generic abort. A cache in
+    // another backend's buffer (e.g. -nkvo) only falls back.
     if (op->op != GGML_OP_NONE) {
-        bool touches_quantized_kv = GgmlOvDecoder::is_quantized_kvcache(op);
-        for (int i = 0; i < GGML_MAX_SRC && op->src[i] != nullptr; i++) {
-            touches_quantized_kv = touches_quantized_kv || GgmlOvDecoder::is_quantized_kvcache(op->src[i]);
+        const ggml_tensor * quantized_kv = GgmlOvDecoder::is_quantized_kvcache(op) ? op : nullptr;
+        for (int i = 0; i < GGML_MAX_SRC && op->src[i] != nullptr && quantized_kv == nullptr; i++) {
+            quantized_kv = GgmlOvDecoder::is_quantized_kvcache(op->src[i]) ? op->src[i] : nullptr;
         }
-        if (touches_quantized_kv) {
-            GGML_ABORT(
-                "ggml-openvino: the OpenVINO GGUF frontend does not support a quantized KV cache (-ctk / -ctv q8_0 or "
-                "q4_0), op %s. Use an f16 KV cache or build without GGML_OPENVINO_GGUF_FRONTEND",
-                ggml_op_name(op->op));
+        if (quantized_kv != nullptr) {
+            const ggml_tensor * storage = quantized_kv->view_src ? quantized_kv->view_src : quantized_kv;
+            if (storage->buffer != nullptr && ggml_backend_buffer_is_openvino(storage->buffer)) {
+                GGML_ABORT(
+                    "ggml-openvino: the OpenVINO GGUF frontend does not support a quantized KV cache (-ctk / -ctv q8_0 "
+                    "or q4_0), op %s. Use an f16 KV cache or build without GGML_OPENVINO_GGUF_FRONTEND",
+                    ggml_op_name(op->op));
+            }
+            return {false, "a quantized KV cache is not supported by the OpenVINO GGUF frontend"};
         }
     }
 
@@ -63,10 +68,31 @@ ggml_openvino_op_support ov_frontend_supports_op(const ggml_tensor * op) {
     if (op->op == GGML_OP_GET_ROWS && op->ne[3] != 1) {
         return {false, "GET_ROWS with ne[3] != 1 (ne[3]=" + std::to_string(op->ne[3]) + ") is not supported"};
     }
+
+    // the frontend multiplies in f16, so src1 values beyond the f16 range would overflow
+    if (op->op == GGML_OP_MUL_MAT && ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+        return {false, "MUL_MAT with an f32 precision src1 is not supported"};
+    }
+
+    // a 3-D MXFP4 tensor is stored in the packed layout that only MUL_MAT_ID reads, not as one matrix per batch
+    if (op->op == GGML_OP_MUL_MAT && op->src[0]->type == GGML_TYPE_MXFP4 && op->src[0]->ne[2] > 1) {
+        return {false, "MUL_MAT with a 3D MXFP4 src[0] is not supported"};
+    }
     return {true, ""};
 }
 
+const char * ov_frontend_gdn_unsupported_reason(const ggml_tensor * op) {
+    GGML_UNUSED(op);
+    return nullptr;
+}
+
 bool ov_frontend_supports_off_grid_src(const ggml_tensor * op, int i) {
+    GGML_UNUSED(op);
+    GGML_UNUSED(i);
+    return false;
+}
+
+bool ov_frontend_supports_overlapping_rows_src(const ggml_tensor * op, int i) {
     GGML_UNUSED(op);
     GGML_UNUSED(i);
     return false;
