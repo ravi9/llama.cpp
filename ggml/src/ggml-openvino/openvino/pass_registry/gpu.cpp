@@ -1,5 +1,6 @@
 #include "ggml-openvino/ggml-openvino-extra.h"
 #include "ggml-openvino/openvino/pass/align_eltwise_ranks.h"
+#include "ggml-openvino/openvino/pass/canonicalize_gated_residual.h"
 #include "ggml-openvino/openvino/pass/convert_packed_mxfp4_matmul.h"
 #include "ggml-openvino/openvino/pass/fuse_moe_compressed.h"
 #include "ggml-openvino/openvino/pass/fuse_moe_router.h"
@@ -34,6 +35,7 @@ void register_gpu_passes(ov::pass::Manager & manager, const GraphTraits & traits
 
     // f16 range: apply a scalar scale before a weight MatMul instead of after it (granite residual_scale).
     manager.register_pass<pass::MoveScaleBeforeMatMul>();
+    manager.register_pass<pass::CanonicalizeGatedResidual>();
 
     // Workaround for an OpenVINO GPU-plugin defect: an eltwise op whose operands differ in
     // rank is computed wrongly once the plugin fuses it as a post-op into `rms`. gemma-4

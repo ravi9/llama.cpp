@@ -1,4 +1,5 @@
 #include "../op_table.h"
+#include "../pass/canonicalize_gated_residual.h"
 #include "../utils.h"
 
 #include <cstring>
@@ -31,6 +32,7 @@ OutputVector translate_dsv4_hc_pre(const NodeContext & context) {
     ov::Output<ov::Node> result;
     if (scale == 1.0f / static_cast<float>(streams)) {
         result = std::make_shared<ov::op::v1::ReduceMean>(y, axis, false);
+        result.get_node()->get_rt_info()[pass::gated_residual_read] = true;
     } else {
         result = std::make_shared<ov::op::v1::Multiply>(
             std::make_shared<ov::op::v1::ReduceSum>(y, axis, false),
