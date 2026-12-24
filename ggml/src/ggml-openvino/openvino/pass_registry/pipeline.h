@@ -23,8 +23,6 @@ namespace ov {
 namespace frontend {
 namespace ggml {
 
-class GgmlDecoder;
-
 namespace pipeline {
 
 enum class Device { CPU, GPU, NPU };
@@ -38,7 +36,12 @@ struct GraphTraits {
     std::set<std::string> cache_output_names;
 };
 
-GraphTraits analyze_graph(const GgmlDecoder & decoder);
+// Frontend-independent: the passes only depend on the device and the execution mode.
+// kv_only_outputs: keep only the Results named in cache_output_names (static KV-only prefill).
+GraphTraits analyze_graph(bool is_static,
+                          bool is_stateful,
+                          bool kv_only_outputs = false,
+                          std::set<std::string> cache_output_names = {});
 
 void register_common_passes(ov::pass::Manager & manager, const GraphTraits & traits);
 void register_device_passes(ov::pass::Manager & manager, const GraphTraits & traits);

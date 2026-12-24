@@ -2,17 +2,13 @@
 
 #include "device/npu_config.h"
 #include "device/npu_quant_policy.h"
+#include "frontend.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
 #include "ggml-openvino.h"
 #include "ggml-openvino/ggml-decoder.h"
 #include "ggml.h"
 #include "model-cache.h"
-#include "openvino/frontend.h"
-#include "openvino/input_model.h"
-#include "openvino/paged_gdn_fusion.h"
-#include "openvino/recurrent_replay_fusion.h"
-#include "openvino/recurrent_state_rows.h"
 
 #include <algorithm>
 #include <atomic>
@@ -109,7 +105,7 @@ std::optional<ov::Tensor> try_make_kv_sliced_tensor(const std::shared_ptr<GgmlOv
     // Static graphs bake the sliced length into the prefill graph; decode is sliced to its KV window
     // with GGML_OPENVINO_NPU_BLOB_PREBUILD and otherwise keeps its full-context graph.
     const bool slice = !ggml_decoder->is_static() ? ggml_openvino_kv_slice_enabled() :
-                       ggml_decoder->m_is_prefill ? ggml_openvino_kv_slice_enabled() :
+                       ggml_decoder->m_is_prefill ? ggml_openvino_static_kv_slice_enabled() :
                                                     ggml_openvino_npu_decode_bucket() > 0;
     if (!slice || ggml_decoder->is_stateful()) {
         return std::nullopt;
@@ -228,8 +224,7 @@ std::optional<ov::Tensor> try_make_kv_4d_tensor(const std::shared_ptr<GgmlOvDeco
 // Column count of a static KQ mask input; must match GgmlOvDecoder::get_graph_input_shape().
 static size_t get_static_attention_size(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder, const std::string & name) {
     const bool is_swa = ggml_decoder->is_swa_mask(ggml_decoder->get_input_ggml_tensor(name));
-    if (ggml_decoder->m_is_prefill ? ggml_openvino_kv_slice_enabled() :
-                                     ggml_openvino_npu_decode_bucket() > 0) {
+    if (ggml_decoder->m_is_prefill ? ggml_openvino_static_kv_slice_enabled() : ggml_openvino_npu_decode_bucket() > 0) {
         const auto & params = ggml_decoder->get_compute_params();
         const int attention_size = is_swa ? params.attention_size_swa : params.attention_size;
         if (attention_size > 0) {
@@ -261,6 +256,10 @@ static uint64_t ggml_openvino_model_cache_extra_cfg(bool stateful, bool recurren
     if (ggml_openvino_is_npu()) {
         extra_cfg = extra_cfg * 131 + static_cast<uint64_t>(ggml_openvino_get_npu_requant_type());
         extra_cfg = extra_cfg * 131 + (ggml_openvino_npu_keeps_q8_0() ? 1u : 0u);
+    }
+    // Only a frontend with settings of its own changes the key, so the in-tree translator's cache entries stay valid.
+    if (const uint64_t frontend_salt = ov_frontend_cache_salt()) {
+        extra_cfg = extra_cfg * 131 + frontend_salt;
     }
     return extra_cfg;
 }
@@ -337,7 +336,7 @@ static std::string compiled_graph_key(const ggml_cgraph * graph,
     for (int i = 0; i < graph->n_leafs; ++i) {
         visit(graph->leafs[i]);
     }
-    for (const auto & input : decoder.get_model_extra_inputs()) {
+    for (const auto & input : decoder.get_model_extra_input_infos()) {
         append_string(input.first);
         append_string(input.second.type.get_type_name());
         if (input.second.parameter_shape.rank().is_static()) {
@@ -391,7 +390,7 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
         append(layer);
         append(heads);
     }
-    for (const auto & [name, input] : decoder.get_model_inputs()) {
+    for (const auto & [name, input] : decoder.get_model_input_infos()) {
         append_string(name);
         append_string(input.type.get_type_name());
     }
@@ -399,7 +398,7 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
         append_string(name);
         append(tensor->type);
     }
-    for (const auto & [name, input] : decoder.get_model_extra_inputs()) {
+    for (const auto & [name, input] : decoder.get_model_extra_input_infos()) {
         append_string(name);
         append_string(input.type.get_type_name());
         // Replay control lengths change with the batch. The compiled graph uses the declared Parameter shape.
@@ -439,13 +438,12 @@ static bool ggml_openvino_cpu_blob_importable(const std::string & device, const 
 }
 
 static std::string_view get_compact_bank_output_prefix(const std::string & name) {
-    using namespace ov::frontend::ggml;
-    return name.compare(0, replay_cache_rows_prefix.size(), replay_cache_rows_prefix) == 0 ? replay_cache_rows_prefix :
-                                                                                             std::string_view{};
+    constexpr auto prefix = ov_frontend_replay_cache_rows_prefix;
+    return name.compare(0, prefix.size(), prefix) == 0 ? prefix : std::string_view{};
 }
 
 static bool is_compact_bank_input(const std::string & name) {
-    const auto prefix = ov::frontend::ggml::replay_bank_input_prefix;
+    const auto prefix = ov_frontend_replay_bank_input_prefix;
     return name.compare(0, prefix.size(), prefix) == 0;
 }
 
@@ -496,7 +494,7 @@ static size_t compact_bank_row_count(const GgmlOvDecoder & decoder) {
     if (params.replay) {
         return params.replay->counts.size();
     }
-    if (ov::frontend::ggml::compact_recurrent_slot_begin(decoder) >= 0) {
+    if (ov_frontend_compact_recurrent_slot_begin(decoder) >= 0) {
         return params.s_copy_active_slot_len;
     }
     return 0;
@@ -509,13 +507,13 @@ static bool compiled_model_matches_graph(const ov::CompiledModel & model,
     if (model.inputs().size() != inputs.size() || model.outputs().size() != outputs.size()) {
         return false;
     }
-    const auto & graph_inputs = decoder.get_model_inputs();
-    const auto & extra_inputs = decoder.get_model_extra_inputs();
+    const auto & graph_inputs = decoder.get_model_input_infos();
+    const auto & extra_inputs = decoder.get_model_extra_input_infos();
     const auto & graph_outputs = decoder.get_model_outputs();
     for (size_t i = 0; i < inputs.size(); ++i) {
         const auto & port = model.input(i);
         if (is_compact_bank_input(inputs[i])) {
-            const auto name = inputs[i].substr(ov::frontend::ggml::replay_bank_input_prefix.size());
+            const auto name = inputs[i].substr(ov_frontend_replay_bank_input_prefix.size());
             const size_t active = compact_bank_row_count(decoder);
             if (graph_inputs.count(name) == 0 || active == 0) {
                 return false;
@@ -842,15 +840,18 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
         }
     }
 
+    // A view bound as an input of its own (a slice of a tensor owned by another split) shares its root's extra, which
+    // describes the whole root rather than the slice, so it is bound from its own data and extent below.
+    const bool external_view = ggml_decoder->is_external_view_input(ggml_tensor);
     // A graph may start at the consumer of a layout alias. Its cached dense tensor
     // describes the original storage, not the order expected by the consumer.
     const bool permuted_input = (ggml_tensor->op == GGML_OP_TRANSPOSE || ggml_tensor->op == GGML_OP_PERMUTE) &&
                                 ggml_tensor->data != nullptr && ggml_blck_size(ggml_tensor->type) == 1;
-    if ((ggml_decoder->is_splited_model() || permuted_input) && !ggml_is_contiguous(ggml_tensor)) {
+    if ((ggml_decoder->is_splited_model() || permuted_input || external_view) && !ggml_is_contiguous(ggml_tensor)) {
         return make_contiguous_split_input_tensor(ggml_tensor, GgmlOvDecoder::get_shape(ggml_tensor));
     }
 
-    if (ggml_tensor->extra != nullptr && !ggml_decoder->is_splited_model()) {
+    if (ggml_tensor->extra != nullptr && !ggml_decoder->is_splited_model() && !external_view) {
         auto * extra_base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
         if (extra_base->type == ggml_openvino_extra_base::Type::TENSOR) {
             auto * tensor_extra = static_cast<ggml_openvino_tensor_extra *>(extra_base);
@@ -860,13 +861,18 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
                 return ggml_decoder->cached_kv_tensor(ggml_tensor, tensor.get_element_type(), tensor.get_shape(),
                                                       [&] { return tensor; });
             }
-            return *tensor_extra->tensor;
+            // Views and reshapes of a backend tensor share its extra; that tensor has the storage's
+            // shape (e.g. [1, 1, T, 512] for a Vcur viewed as [1, T, 2, 256]), so only use it as is.
+            if (!ggml_decoder->binds_view_extra_by_shape() || ggml_tensor->view_src == nullptr ||
+                tensor_extra->tensor->get_shape() == GgmlOvDecoder::get_shape(ggml_tensor)) {
+                return *tensor_extra->tensor;
+            }
         }
     }
 
     auto * input_data = ggml_tensor->data;
     ov::Shape input_shape;
-    if (ggml_tensor->op == GGML_OP_VIEW && !ggml_decoder->is_splited_model()) {
+    if (ggml_tensor->op == GGML_OP_VIEW && !ggml_decoder->is_splited_model() && !external_view) {
         // This case is added to make test-backend-ops work
         input_shape = GgmlOvDecoder::get_shape(ggml_tensor->view_src);
     } else {
@@ -893,8 +899,8 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
 
 ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder, const std::string & param_name) {
     ov::Tensor input_tensor;
-    auto extra_input = ggml_decoder->get_model_extra_inputs().find(param_name);
-    if (extra_input != ggml_decoder->get_model_extra_inputs().end()) {
+    auto extra_input = ggml_decoder->get_model_extra_input_infos().find(param_name);
+    if (extra_input != ggml_decoder->get_model_extra_input_infos().end()) {
         auto & cached = ggml_decoder->runtime_input_tensors[param_name];
         if (!cached || cached.get_element_type() != extra_input->second.type ||
             cached.get_shape() != extra_input->second.shape) {
@@ -971,7 +977,7 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
         return make_host_rows_tensor(node, row, 1, 1);
     }
     // NPU decoding stage
-    if (ggml_decoder->get_model_extra_inputs().count(param_name)) {
+    if (ggml_decoder->get_model_extra_input_infos().count(param_name)) {
         return get_ov_input_tensor(ggml_decoder, param_name);
     }
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
@@ -1062,7 +1068,7 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
     if (param_name.rfind("ggml_hfa_past_", 0) == 0) {
         const std::string cache_name = param_name.substr(strlen("ggml_hfa_past_"));
         const ggml_tensor * kv_tensor = nullptr;
-        for (const auto & [name, _] : ggml_decoder->get_model_inputs()) {
+        for (const auto & [name, _] : ggml_decoder->get_model_input_infos()) {
             if (name.substr(0, name.find('#')) == cache_name) {
                 kv_tensor = ggml_decoder->get_input_ggml_tensor(name);
                 break;
@@ -1071,7 +1077,7 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         if (kv_tensor == nullptr) {
             throw std::runtime_error("HFA past KV source not found for " + param_name);
         }
-        const auto & info = ggml_decoder->get_model_extra_inputs().at(param_name);
+        const auto & info = ggml_decoder->get_model_extra_input_infos().at(param_name);
         // Shape is [1, past, heads, head_size], or [1, heads, past, head_size] for head-major KV
         // ([1, heads, head_size, past] for transposed V).
         const bool head_major = ggml_openvino_npu_kv_head_major_enabled();
@@ -1099,7 +1105,7 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         return zero;
     }
     if (param_name == "ggml_hfa_mask") {
-        const auto & info = ggml_decoder->get_model_extra_inputs().at(param_name);
+        const auto & info = ggml_decoder->get_model_extra_input_infos().at(param_name);
         ov::Tensor input_tensor(info.type, info.shape);
         auto * data = static_cast<ggml_fp16_t *>(input_tensor.data());
         const size_t context_size = info.shape[3];
@@ -1127,7 +1133,7 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         *input_tensor.data<int64_t>() = 0;
         return input_tensor;
     }
-    if (ggml_decoder->get_model_extra_inputs().count(param_name)) {
+    if (ggml_decoder->get_model_extra_input_infos().count(param_name)) {
         return get_ov_input_tensor(ggml_decoder, param_name);
     }
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
@@ -1303,10 +1309,9 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
     std::unique_lock<std::mutex> compile_lock(cache.mutex);
     bool naive = true;
     auto model_weights = GgmlOvDecoder::create_weight_nodes(cgraph, naive);
-    auto decoder = std::make_shared<GgmlOvDecoder>(cgraph, model_weights);
+    auto decoder = ov_frontend_make_decoder(cgraph, model_weights);
     decoder->device = device;
-    auto input_model = std::make_shared<ov::frontend::ggml::InputModel>(decoder);
-    auto model = ov::frontend::ggml::FrontEnd::convert(input_model, naive);
+    auto model = ov_frontend_convert(decoder, naive);
     if (ggml_openvino_getenv_int("GGML_OPENVINO_DUMP_IR")) {
         ov::serialize(model, "IR_naive.xml");
     }
@@ -1338,7 +1343,6 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
     // Destroy the frontend graph under the compilation lock as well: it can
     // still own edges into the shared weight nodes.
     model.reset();
-    input_model.reset();
     decoder->clear_model_weights();
     model_weights.clear();
     compile_lock.unlock();
@@ -1414,7 +1418,7 @@ bool io_staging_enabled() {
 
 // Told from the ggml side: asking an ov::Tensor if it is remote is slow (it throws for a host tensor).
 bool is_host_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder, const std::string & name) {
-    if (ggml_decoder->get_model_extra_inputs().count(name) != 0) {
+    if (ggml_decoder->get_model_extra_input_infos().count(name) != 0) {
         return true;
     }
     const auto * t = ggml_decoder->get_input_ggml_tensor(name);
@@ -1437,7 +1441,7 @@ bool stageable_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                      const std::string & name,
                      const ov::Tensor & t) {
     static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();
-    if (host_get_rows && t.get_byte_size() > 0 && ggml_decoder->get_model_extra_inputs().count(name) == 0) {
+    if (host_get_rows && t.get_byte_size() > 0 && ggml_decoder->get_model_extra_input_infos().count(name) == 0) {
         const auto * src = ggml_decoder->get_input_ggml_tensor(name);
         if (src != nullptr && src->op == GGML_OP_GET_ROWS) {
             return true;
@@ -1631,7 +1635,7 @@ RecurrentRowPlan make_compact_bank_row_plan(const GgmlOvDecoder & decoder) {
         const auto & replay = *params.replay;
         return {replay.row_pairs, replay.counts.size(), replay.reset_rows};
     }
-    return make_ordinary_recurrent_row_plan(decoder, ov::frontend::ggml::compact_recurrent_slot_begin(decoder),
+    return make_ordinary_recurrent_row_plan(decoder, ov_frontend_compact_recurrent_slot_begin(decoder),
                                             params.s_copy_active_slot_len);
 }
 
@@ -1890,6 +1894,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             if (!ggml_decoder->is_splited_model()) {
                 cache_hit = old_m_params.can_reuse_dynamically(m_params);
             }
+            if (cache_hit && !ggml_decoder->can_reuse_for(c_params)) {
+                cache_hit = false;
+            }
             // A model converted from a one-token graph may have the token dim in the wrong place for more tokens
             // (GLM-4.7-Flash -fa off: a warm-up decode, then a prompt). Convert again; that model also runs decode.
             if (cache_hit && !ggml_decoder->can_run_tokens(c_params.input_len)) {
@@ -1914,12 +1921,13 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             if (stateful_kv_only) {
                 const auto * inp_pos = get_inp_pos_tensor(cgraph);
                 int32_t * pos_data = (int32_t *) inp_pos->data;
-                auto pos_shape = GgmlOvDecoder::get_shape(inp_pos);
+                const auto n_tokens = static_cast<size_t>(
+                    ov_frontend_stateful_kv_by_tokens() ? get_inp_pos_n_tokens(cgraph, inp_pos) : inp_pos->ne[0]);
                 if (pos_data[0] == 0) {
                     infer_request->reset_state();
-                    r_ctx->stateful_kv_size = pos_shape[3];
+                    r_ctx->stateful_kv_size = n_tokens;
                 } else if (r_ctx->stateful_kv_size == static_cast<size_t>(pos_data[0])) {
-                    r_ctx->stateful_kv_size += pos_shape[3];
+                    r_ctx->stateful_kv_size += n_tokens;
                 } else {
                     const size_t pos_begin = static_cast<size_t>(pos_data[0]);
                     const bool refill = pos_begin > r_ctx->stateful_kv_size;
@@ -2003,7 +2011,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                         ov::Tensor new_state_tensor(state_tensor, begin, end);
                         state.set_state(new_state_tensor);
                     }
-                    r_ctx->stateful_kv_size = pos_begin + pos_shape[3];
+                    r_ctx->stateful_kv_size = pos_begin + n_tokens;
                 }
             }
 
@@ -2024,8 +2032,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 entry->infer_request.reset();
             }
             auto weight_names = get_weight_names(cgraph);
-            ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, weight_names,
-                                                          is_static, r_ctx->stateful, model_is_splitted);
+            ggml_decoder = ov_frontend_make_decoder(cgraph, m_params, c_params, weight_names, is_static,
+                                                    r_ctx->stateful, model_is_splitted);
             ggml_decoder->device = device;
             const std::string model_cache_dir = ggml_openvino_model_cache_dir();
             const std::string exact_key = cache_enabled ? compiled_graph_key(cgraph, *ggml_decoder, device) : "";
@@ -2038,7 +2046,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 if (ggml_decoder->get_compute_params().replay) {
                     // Preserve the fingerprint of the compact replay graph with six-input GDN support.
                     extra_cfg = extra_cfg * 131 + 15;
-                } else if (ov::frontend::ggml::compact_recurrent_slot_begin(*ggml_decoder) >= 0) {
+                } else if (ov_frontend_compact_recurrent_slot_begin(*ggml_decoder) >= 0) {
                     extra_cfg = extra_cfg * 131 + 2;
                 }
                 model_fp =
@@ -2201,13 +2209,12 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             } else {
                 auto model_weights = GgmlOvDecoder::create_weight_nodes(cgraph);
 
-                ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, model_weights, is_static,
-                                                               r_ctx->stateful, model_is_splitted);
+                ggml_decoder = ov_frontend_make_decoder(cgraph, m_params, c_params, model_weights, is_static,
+                                                        r_ctx->stateful, model_is_splitted);
                 ggml_decoder->device = device;
                 decoder_end_time = ggml_time_us();
 
-                auto input_model = std::make_shared<ov::frontend::ggml::InputModel>(ggml_decoder);
-                model = ov::frontend::ggml::FrontEnd::convert(input_model);
+                model = ov_frontend_convert(ggml_decoder);
                 ggml_decoder->clear_model_weights();
                 conversion_end_time = ggml_time_us();
 
@@ -2282,7 +2289,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             }  // end non-imported (compile) path
 
             entry->paged_gdn_banks =
-                ov::frontend::ggml::get_paged_gdn_banks(*ggml_decoder, ov_input_names, ov_output_names);
+                ov_frontend_paged_gdn_banks(*ggml_decoder, ov_input_names, ov_output_names);
             entry->replay_state_alias_supported =
                 ggml_openvino_is_gpu() &&
                 (reused_shared_model ? shared_it->second.replay_state_alias_supported :
@@ -2302,7 +2309,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
 
             if (stateful_kv_only && cache_enabled) {
                 const auto * inp_pos = get_inp_pos_tensor(cgraph);
-                auto pos_shape = GgmlOvDecoder::get_shape(inp_pos);
+                const auto n_tokens = static_cast<size_t>(
+                    ov_frontend_stateful_kv_by_tokens() ? get_inp_pos_n_tokens(cgraph, inp_pos) : inp_pos->ne[0]);
                 // A freshly compiled model starts with an empty state, so it can only serve a
                 // sequence from its beginning. A non-zero start position means the KV history was
                 // built elsewhere (a restored ggml cache), which the state cannot adopt.
@@ -2315,7 +2323,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                         pos_begin);
                     return GGML_STATUS_FAILED;
                 }
-                r_ctx->stateful_kv_size = pos_shape[3];
+                r_ctx->stateful_kv_size = n_tokens;
                 const auto kv_param_res_names = ggml_decoder->get_kv_param_res_names();
                 for (const auto & pair : kv_param_res_names) {
                     r_ctx->kv_state_input_name_map[pair.first + pair.second] = pair.first;
@@ -2335,6 +2343,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     "or disable GGML_OPENVINO_STATEFUL_EXECUTION.\n");
                 return GGML_STATUS_FAILED;
             }
+        } else {
+            ggml_decoder->before_infer(cgraph);
         }
 
         const auto bind_start = ggml_time_us();
@@ -2353,7 +2363,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             ov::Tensor input_tensor;
             uint64_t id;
             if (is_compact_bank_input(param_name)) {
-                const auto name = param_name.substr(ov::frontend::ggml::replay_bank_input_prefix.size());
+                const auto name = param_name.substr(ov_frontend_replay_bank_input_prefix.size());
                 const auto * bank = ggml_decoder->get_input_ggml_tensor(name);
                 const auto & plan = get_compact_row_plan();
                 const bool remote = can_bind_remote_recurrent_rows(bank, device);
@@ -2518,7 +2528,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     paged_row_plan.emplace(std::move(plan));
                 }
             } else {
-                ov::frontend::ggml::prepare_paged_gdn_banks(*ggml_decoder, paged.names);
+                ov_frontend_prepare_paged_gdn_banks(*ggml_decoder, paged.names);
             }
         }
         auto * paged_scratch = paged_row_plan ? recurrent_move_scratch(*ggml_decoder, paged_banks, *paged_row_plan,
@@ -2658,8 +2668,7 @@ static std::shared_ptr<ov::Model> convert_static_model(const static_build_args &
     if (a.skip_weights) {
         return nullptr;
     }
-    auto input_model = std::make_shared<ov::frontend::ggml::InputModel>(decoder);
-    auto model = ov::frontend::ggml::FrontEnd::convert(input_model);
+    auto model = ov_frontend_convert(decoder);
     decoder->clear_model_weights();
     local_conversion_end_time = ggml_time_us();
 
@@ -2740,19 +2749,19 @@ static void build_static_model(const static_build_args & a,
         }
         // The frontend drops inputs nothing reads: HFA prefill, KV-only prefill (out_ids) and host gather (token
         // ids) can leave decoder inputs out of the compiled model. Keep the decoder order.
-        for (const auto & [name, _] : decoder->get_model_inputs()) {
+        for (const auto & [name, _] : decoder->get_model_input_infos()) {
             if (compiled_input_names.count(name) != 0) {
                 names_in.push_back(name);
             }
         }
-        for (const auto & [name, info] : decoder->get_model_extra_inputs()) {
+        for (const auto & [name, info] : decoder->get_model_extra_input_infos()) {
             if (info.is_parameter && compiled_input_names.count(name) != 0) {
                 names_in.push_back(name);
             }
         }
         // A KV-only prefill model keeps only the cache outputs (pass::KeepCacheResults), in decoder order.
-        for (const auto & name : decoder->is_kv_only_outputs() ? decoder->get_cache_output_names() :
-                                                                 decoder->get_model_output_names()) {
+        for (const auto & name :
+             decoder->is_kv_only_outputs() ? decoder->get_cache_output_names() : decoder->get_model_output_name_set()) {
             names_out.push_back(name);
         }
         if (names_in.size() != compiled_model.inputs().size() || names_out.size() != compiled_model.outputs().size()) {
@@ -2942,7 +2951,7 @@ static std::vector<ov_static_variant_key> static_variant_keys(const static_graph
     const int ctx = a.m_params.ctx_per_seq;
     std::vector<int> windows;
     if (prefill) {
-        windows = ggml_openvino_kv_slice_enabled() && !a.m_params.is_cacheless_attn ?
+        windows = ggml_openvino_static_kv_slice_enabled() && !a.m_params.is_cacheless_attn ?
                       static_kv_windows(ctx, ggml_openvino_kv_slice_base()) :
                       std::vector<int>{a.c_params.attention_size};
     } else {
@@ -3057,8 +3066,8 @@ static std::shared_ptr<GgmlOvDecoder> static_build_decoder(const static_graph_ar
     c_params.attention_size = k.attention_size;
     c_params.attention_size_swa = k.attention_size_swa;
     c_params.output_len = k.output_len;
-    auto decoder = std::make_shared<GgmlOvDecoder>(a.cgraph, m_params, c_params, weights, /*is_static=*/true,
-                                                   /*stateful=*/false, false, k.prefill, a.chunk);
+    auto decoder = ov_frontend_make_decoder(a.cgraph, m_params, c_params, weights, /*is_static=*/true,
+                                            /*stateful=*/false, false, k.prefill, a.chunk);
     decoder->set_kv_only_outputs(k.prefill && e.kv_only_prefill);
     decoder->device = a.device;
     return decoder;
@@ -3353,7 +3362,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
 
     // Decode KV window: smallest base*2^k covering the next decode position, clamped to ctx. Prefill
     // calls pick the decode model their KV-only output step runs.
-    const int decode_bucket = (!no_kv_cache && cache_enabled && inp_pos != nullptr && inp_pos->type == GGML_TYPE_I32) ?
+    const int decode_bucket = (ov_frontend_kv_windows() && !no_kv_cache && cache_enabled && inp_pos != nullptr &&
+                               inp_pos->type == GGML_TYPE_I32) ?
                                   ggml_openvino_npu_decode_bucket() :
                                   0;
     int decode_window = m_params.ctx_per_seq;
@@ -3451,7 +3461,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     if (is_prefill) {
         // The output count is part of the static prefill shape (more than 1 only for llama-perplexity).
         needed = {true, c_params.attention_size, c_params.attention_size_swa, c_params.output_len};
-        if (ggml_openvino_kv_slice_enabled() && !ggml_openvino_npu_kv_head_major_enabled()) {
+        if (ggml_openvino_static_kv_slice_enabled() && !ggml_openvino_npu_kv_head_major_enabled()) {
             // A larger loaded prefill model also serves a smaller attended length: the extra KV rows are masked, as
             // with the power-of-two rounding. Head-major KV is bound at the storage size, so it keeps the exact
             // match. The map order makes the first match the smallest.
@@ -3538,8 +3548,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     }
     if (!entry->ptr) {
         auto weight_names = get_weight_names(cgraph);
-        entry->ptr = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, weight_names, is_static, stateful,
-                                                     false, is_prefill, prefill_chunk_size);
+        entry->ptr = ov_frontend_make_decoder(cgraph, m_params, c_params, weight_names, is_static, stateful, false,
+                                              is_prefill, prefill_chunk_size);
         entry->ptr->device = device;
         ggml_decoder = entry->ptr;
     } else {
@@ -3565,7 +3575,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             std::string name = input_name;
             if (input_name.rfind("ggml_hfa_past_", 0) == 0) {
                 const std::string cache_name = input_name.substr(strlen("ggml_hfa_past_"));
-                for (const auto & [model_input, _] : ggml_decoder->get_model_inputs()) {
+                for (const auto & [model_input, _] : ggml_decoder->get_model_input_infos()) {
                     if (model_input.substr(0, model_input.find('#')) == cache_name) {
                         name = model_input;
                         break;
@@ -3585,6 +3595,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             }
         }
     }
+
+    ggml_decoder->before_infer(cgraph);
 
     if (is_prefill) {
         const int64_t inp_len = input_tokens;
@@ -3693,7 +3705,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             // decode model on it: it rewrites that token's KV rows with the same values and runs the layers the
             // prefill model dropped, reading the now complete cache.
             const ggml_tensor * out_ids = nullptr;
-            for (const auto & [name, info] : ggml_decoder->get_model_inputs()) {
+            for (const auto & [name, info] : ggml_decoder->get_model_input_infos()) {
                 const ggml_tensor * tensor = ggml_decoder->get_input_ggml_tensor(name);
                 // gemma-4's inp_prune_keep indexes the gathered rows, not the rows of the graph
                 if (tensor != nullptr && tensor != ggml_decoder->get_model_params().prune_keep &&

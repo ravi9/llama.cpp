@@ -147,8 +147,11 @@ ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlO
                                              "NPU_ENCODER");
         return prefill_config;
     }
-    if (ggml_openvino_npu_hfa_prefill_enabled()) {
-        prefill_config["NPUW_ATTN_HISTORY_SIZE_INPUT"] = decoder.get_hfa_history_input_name();
+    // HFA needs a history-size input, which only some frontends create (see GgmlOvDecoder::get_hfa_history_input_name)
+    const std::string hfa_history_input =
+        ggml_openvino_npu_hfa_prefill_enabled() ? decoder.get_hfa_history_input_name() : std::string();
+    if (!hfa_history_input.empty()) {
+        prefill_config["NPUW_ATTN_HISTORY_SIZE_INPUT"] = hfa_history_input;
         prefill_config["NPUW_ONLINE_PIPELINE"] = "REP";
         // keep the tags of a MoE graph
         const auto isolate = prefill_config.find("NPUW_ONLINE_ISOLATE");

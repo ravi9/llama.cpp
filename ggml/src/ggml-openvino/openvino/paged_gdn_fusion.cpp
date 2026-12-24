@@ -3,7 +3,7 @@
 #include "../ggml-openvino-extra.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
-#include "op/paged_gated_delta_net.hpp"
+#include "ggml-openvino/openvino/op/paged_gated_delta_net.hpp"
 #include "op_table.h"
 #include "utils.h"
 
@@ -136,7 +136,7 @@ PagedGdnBanks get_paged_gdn_banks(const GgmlOvDecoder & decoder,
     const auto * graph = decoder.get_cgraph();
     const auto & params = decoder.get_compute_params();
     const auto * map =
-        decoder.get_model_inputs().count("rs_active_rows") ? decoder.get_input_ggml_tensor("rs_active_rows") : nullptr;
+        decoder.get_model_input_infos().count("rs_active_rows") ? decoder.get_input_ggml_tensor("rs_active_rows") : nullptr;
     banks.shared_row_map = map && map->type == GGML_TYPE_I32 && map->buffer &&
                            ggml_backend_buffer_is_host(map->buffer) && params.gdn_state_slot_begin >= 0 &&
                            params.shared_rs_reset && params.cache_rs_reset_len >= 0 &&

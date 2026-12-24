@@ -1,7 +1,6 @@
 #include "pipeline.h"
 
 #include "ggml-openvino/ggml-openvino-extra.h"
-#include "ggml-openvino/openvino/decoder.h"
 #include "ggml-openvino/openvino/pass/fuse_argsort_topk.h"
 #include "ggml-openvino/openvino/pass/fuse_to_conv.h"
 #include "ggml-openvino/openvino/pass/keep_cache_results.h"
@@ -17,14 +16,17 @@ namespace frontend {
 namespace ggml {
 namespace pipeline {
 
-GraphTraits analyze_graph(const GgmlDecoder & decoder) {
+GraphTraits analyze_graph(bool is_static,
+                          bool is_stateful,
+                          bool kv_only_outputs,
+                          std::set<std::string> cache_output_names) {
     GraphTraits traits;
     traits.device = ggml_openvino_is_npu() ? Device::NPU : ggml_openvino_is_gpu() ? Device::GPU : Device::CPU;
-    traits.is_static = decoder.is_static();
-    traits.is_stateful = decoder.is_stateful();
-    traits.kv_only_outputs = decoder.is_kv_only_outputs();
+    traits.is_static = is_static;
+    traits.is_stateful = is_stateful;
+    traits.kv_only_outputs = kv_only_outputs;
     if (traits.kv_only_outputs) {
-        traits.cache_output_names = decoder.get_cache_output_names();
+        traits.cache_output_names = std::move(cache_output_names);
     }
     return traits;
 }

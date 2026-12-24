@@ -32,7 +32,7 @@ int64_t compact_recurrent_slot_begin(const GgmlOvDecoder & decoder) {
     const auto & compute = decoder.get_compute_params();
     if (decoder.m_naive || decoder.is_static() || decoder.is_stateful() || decoder.is_splited_model() ||
         !ggml_openvino_is_gpu() || decoder.get_model_params().has_rs_rollback || compute.replay ||
-        !decoder.get_model_inputs().count("rs_active_rows") || compute.s_copy_active_slot_len <= 0 ||
+        !decoder.get_model_input_infos().count("rs_active_rows") || compute.s_copy_active_slot_len <= 0 ||
         (compute.conv_history_slot_begin >= 0 && compute.gdn_state_slot_begin >= 0 &&
          compute.conv_history_slot_begin != compute.gdn_state_slot_begin)) {
         return -1;
@@ -88,7 +88,7 @@ RecurrentStateRows::RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & deco
         const auto name = GgmlOvDecoder::get_tensor_name(graph, bank);
         const auto input = tensors.find(name);
         if (input == tensors.end() || !actual->get_model_outputs().count(name) || paged_banks.count(name) ||
-            (gdn && actual->get_output_names(i).size() != 2)) {
+            (gdn && decoder->get_output_names(i).size() != 2)) {
             continue;
         }
         int read_index = -1, write_index = -1;
