@@ -481,6 +481,10 @@ static void ggml_openvino_build_compile_config_for_device(ggml_openvino_device_c
     ggml_openvino_apply_config_overrides(
         cfg.compile_config, ggml_openvino_getenv_str(gpu ? "GGML_OPENVINO_GPU_CONFIG" : "GGML_OPENVINO_CPU_CONFIG"),
         gpu ? "GPU" : "CPU");
+    // OpenVINO 2026.5 crashes when it imports a compiled model with custom GPU kernels from its cache
+    if (gpu && cfg.compile_config.count("CONFIG_FILE") != 0 && cfg.compile_config.erase(ov::cache_dir.name()) != 0) {
+        GGML_LOG_WARN("ggml-openvino: the OpenVINO model cache (CACHE_DIR) is off with custom GPU kernels\n");
+    }
 }
 
 static void ggml_openvino_init_runtime_context_for_device(ggml_openvino_device_config & cfg,
