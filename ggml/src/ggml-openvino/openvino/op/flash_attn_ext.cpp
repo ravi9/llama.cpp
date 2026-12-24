@@ -265,7 +265,7 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
 
     // A q8_0 / q4_0 KV cache with the CustomQKVAttention and CustomQKVMerge kernels (openvino/kernels): the
     // kernels read the cache bytes for every batch size (no dequantized copy). Head size 128 and a GQA factor that is a
-    // multiple of 4 (batch path: q heads in groups of 4) only, on GPUs with XMX (batch path: DPAS), not for the
+    // multiple of 4 (batch path: q heads in groups of 4) only, on Xe2+ GPUs with XMX (batch path: DPAS), not for the
     // sliding-window rows (attention_size_swa).
     const int kv_type = context.get_input_ggml_type(1);
     if (use_manual_gqa_attention && has_mask && logit_softcap == 0.0f && head_size == 128 && factor % 4 == 0 &&

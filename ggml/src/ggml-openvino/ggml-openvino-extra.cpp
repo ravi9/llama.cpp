@@ -800,14 +800,23 @@ bool ggml_openvino_gpu_has_xmx() {
     if (!ggml_openvino_is_gpu()) {
         return false;
     }
+    // Every selected GPU (-sm layer gives each some layers): XMX, and Xe2 or newer (architecture 20+), for the DPAS
+    // calls at subgroup size 16, which need a minimum subgroup size of 16
     static const bool xmx = [] {
-        try {
-            const auto caps =
-                ov_singleton_core().get_property(ggml_openvino_get_device_name(), ov::device::capabilities);
-            return std::find(caps.begin(), caps.end(), "GPU_HW_MATMUL") != caps.end();
-        } catch (...) {
-            return false;
+        for (const auto & device : ggml_openvino_get_device_config().selected_devices) {
+            try {
+                const auto caps = ov_singleton_core().get_property(device, ov::device::capabilities);
+                const auto arch = ov_singleton_core().get_property(device, ov::device::architecture);
+                const size_t ver = arch.find("arch=v");  // "GPU: vendor=0x8086 arch=v20.8.0"
+                if (std::find(caps.begin(), caps.end(), "GPU_HW_MATMUL") == caps.end() || ver == std::string::npos ||
+                    std::atoi(arch.c_str() + ver + 6) < 20) {
+                    return false;
+                }
+            } catch (...) {
+                return false;
+            }
         }
+        return true;
     }();
     return xmx;
 }
