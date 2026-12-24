@@ -777,15 +777,31 @@ bool ggml_openvino_is_gpu() {
     return has_prefix(ggml_openvino_get_device_name(), "GPU");
 }
 
-bool ggml_openvino_has_custom_kernel(const char * type) {
+// The XML file the GPU plugin reads (CONFIG_FILE: GGML_OPENVINO_CUSTOM_KERNELS, or GGML_OPENVINO_GPU_CONFIG) without its
+// comments
+static const std::string & ggml_openvino_custom_kernel_xml() {
     static const std::string xml = [] {
-        const char * path = ggml_openvino_getenv_str("GGML_OPENVINO_CUSTOM_KERNELS");
-        std::ifstream file(path != nullptr ? path : "");
-        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        const auto & config = ggml_openvino_get_compile_config();
+        const auto it = config.find("CONFIG_FILE");
+        if (!ggml_openvino_is_gpu() || it == config.end()) {
+            return std::string();
+        }
+        std::ifstream file(it->second.as<std::string>(), std::ios::binary);
+        std::string text(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>{});
+        for (size_t pos = text.find("<!--"); pos != std::string::npos; pos = text.find("<!--", pos)) {
+            const size_t end = text.find("-->", pos);
+            text.erase(pos, end == std::string::npos ? std::string::npos : end + 3 - pos);
+        }
+        return text;
     }();
+    return xml;
+}
+
+bool ggml_openvino_has_custom_kernel(const char * type) {
     if (!ggml_openvino_is_gpu()) {
         return false;
     }
+    const std::string & xml = ggml_openvino_custom_kernel_xml();
     // Look only at the name of each <CustomLayer> element, not at the names of its <Define> elements.
     const std::string name = "name=\"" + std::string(type) + "\"";
     for (size_t pos = xml.find("<CustomLayer"); pos != std::string::npos; pos = xml.find("<CustomLayer", pos + 1)) {
