@@ -138,7 +138,8 @@ protected:
     // input is shaped explicitly as a token-sized input.
     bool input_follows_dynamic_dims() const override { return false; }
 
-    void compute_node_dynamic_dims() override;
+    int graph_input_dynamic_dim(const ggml_tensor * src, const ggml_tensor * node) const override;
+    bool frontend_node_dynamic_dim(ggml_tensor * node) override;
 
     // KV-cache read descriptors, the runtime inputs and the model input nodes.
     void on_model_inputs_computed() override;

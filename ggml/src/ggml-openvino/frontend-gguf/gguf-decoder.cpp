@@ -1314,372 +1314,157 @@ std::pair<std::vector<int64_t>, std::vector<std::string>> GgmlOvGgufDecoder::des
     return {d, inputs};
 }
 
-// The dynamic-axis propagation the frontend's translators were built against. It differs from the core's (which
-// follows the in-tree translator's output layouts, e.g. for GATED_DELTA_NET and CONCAT), and the frontend derives
-// slice and reshape attributes from it (describe_view, "reshape_target", "output_dynamic_axis").
-void GgmlOvGgufDecoder::compute_node_dynamic_dims() {
-    auto visit_node = [&](auto && self, ggml_tensor * node) -> void {
-        if (!node) {
-            return;
-        }
+// The frontend's translators publish other output layouts than the in-tree translator for these ops (e.g.
+// GATED_DELTA_NET and CONCAT), and the frontend derives slice and reshape attributes from the dims (describe_view,
+// "reshape_target", "output_dynamic_axis").
+int GgmlOvGgufDecoder::graph_input_dynamic_dim(const ggml_tensor * src, const ggml_tensor * node) const {
+    if (is_inp_tok(src, node) || is_inp_pos(src, node) || is_output_idx(src, node)) {
+        return 0;
+    }
+    if (is_inp_scale_rows(src, node)) {
+        return 1;
+    }
+    if (node->op == GGML_OP_VIEW && src->op == GGML_OP_NONE && is_kvcache(src, node) && src->ne[1] > 1 &&
+        !m_model_is_splitted) {
+        return 1;
+    }
+    return -1;
+}
 
-        if (node->op == GGML_OP_CPY) {
-            m_node_dynamic_dims[node] = -1;
+bool GgmlOvGgufDecoder::frontend_node_dynamic_dim(ggml_tensor * node) {
+    // ops that no rule handles stay static instead of reading back as axis 0
+    m_node_dynamic_dims[node] = -1;
+    switch (node->op) {
+    case GGML_OP_GET_ROWS:
+        // out.ne = {src0.ne[0], idx.ne[0], idx.ne[1], idx.ne[2]}: index axis d lands on output axis d + 1.
+        // A dynamic src0 only changes which rows exist, never the output extent.
+        if (m_node_dynamic_dims[node->src[1]] != -1) {
+            const int idx_dyn = m_node_dynamic_dims[node->src[1]];
+            if (idx_dyn < GGML_MAX_DIMS - 1) {
+                m_node_dynamic_dims[node] = idx_dyn + 1;
+            }
         }
-
-        if (m_node_dynamic_dims.count(node)) {
-            return;
+        return true;
+    case GGML_OP_MUL_MAT: {
+        // out.ne = {src0.ne[1], src1.ne[1], src1.ne[2], src1.ne[3]}. Axis 0 of both operands is the
+        // contracted axis and vanishes. src1 (activations / tokens) takes priority over src0 when both
+        // carry a dynamic axis, matching the token-count axis the rest of the graph tracks.
+        const int d0 = m_node_dynamic_dims[node->src[0]];
+        const int d1 = m_node_dynamic_dims[node->src[1]];
+        if (d1 >= 1) {
+            m_node_dynamic_dims[node] = d1;
+        } else if (d0 == 1) {
+            m_node_dynamic_dims[node] = 0;
+        } else if (d0 >= 2) {
+            m_node_dynamic_dims[node] = d0;
         }
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            ggml_tensor * src = node->src[i];
-            if (src == nullptr) {
-                continue;
+        return true;
+    }
+    case GGML_OP_VIEW: {
+        if (node->src[0]->op == GGML_OP_GATED_DELTA_NET) {
+            // The attention rows are reshaped to [n_seq, tokens, heads, head_size]; the state tail is static.
+            size_t view_offset = 0;
+            memcpy(&view_offset, node->op_params, sizeof(view_offset));
+            if (view_offset == 0 && m_node_dynamic_dims[node->src[0]] != -1) {
+                m_node_dynamic_dims[node] = 2;
             }
-            if (is_inp_tok(src, node) || is_inp_pos(src, node) || is_output_idx(src, node)) {
-                m_node_dynamic_dims[src] = 0;
-                continue;
-            }
-            if (is_inp_scale_rows(src, node)) {
-                m_node_dynamic_dims[src] = 1;
-                continue;
-            }
-            if (node->op == GGML_OP_VIEW && src->op == GGML_OP_NONE && is_kvcache(src, node) && src->ne[1] > 1 &&
-                !m_model_is_splitted) {
-                m_node_dynamic_dims[src] = 1;
-                continue;
-            }
-            self(self, src);
+            return true;
         }
-        switch (node->op) {
-        case GGML_OP_NONE:
-            m_node_dynamic_dims[node] = -1;
-            break;
-        case GGML_OP_GET_ROWS:
-            // out.ne = {src0.ne[0], idx.ne[0], idx.ne[1], idx.ne[2]}: index axis d lands on output axis d + 1.
-            // A dynamic src0 only changes which rows exist, never the output extent.
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[1]] != -1) {
-                const int idx_dyn = m_node_dynamic_dims[node->src[1]];
-                if (idx_dyn < GGML_MAX_DIMS - 1) {
-                    m_node_dynamic_dims[node] = idx_dyn + 1;
-                }
-            }
-            break;
-        case GGML_OP_MUL:
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[0]] != -1) {
-                m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
-            }
-            if (m_node_dynamic_dims[node->src[1]] != -1) {
-                m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
-            }
-            break;
-        case GGML_OP_MUL_MAT: {
-            // out.ne = {src0.ne[1], src1.ne[1], src1.ne[2], src1.ne[3]}. Axis 0 of both operands is the
-            // contracted axis and vanishes. src1 (activations / tokens) takes priority over src0 when both
-            // carry a dynamic axis, matching the token-count axis the rest of the graph tracks.
-            m_node_dynamic_dims[node] = -1;
-            const int d0 = m_node_dynamic_dims[node->src[0]];
-            const int d1 = m_node_dynamic_dims[node->src[1]];
-            if (d1 >= 1) {
-                m_node_dynamic_dims[node] = d1;
-            } else if (d0 == 1) {
-                m_node_dynamic_dims[node] = 0;
-            } else if (d0 >= 2) {
-                m_node_dynamic_dims[node] = d0;
-            }
-            break;
-        }
-        case GGML_OP_PERMUTE:
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[0]] != -1) {
-                // ggml_permute stores op_params[i] = the result axis that source axis i moves to.
-                const int dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
-                m_node_dynamic_dims[node] = node->op_params[dynamic_dim_idx];
-            }
-            break;
-        case GGML_OP_VIEW: {
-            // Use stride-based matching: the stride of a VIEW dimension directly
-            // encodes which source dimension it indexes into, so it uniquely
-            // identifies the dynamic dim even when two dims share the same size.
-            m_node_dynamic_dims[node] = -1;
-            if (node->src[0]->op == GGML_OP_GATED_DELTA_NET) {
-                // The attention rows are reshaped to [n_seq, tokens, heads, head_size]; the state tail is static.
-                size_t view_offset = 0;
-                memcpy(&view_offset, node->op_params, sizeof(view_offset));
-                if (view_offset == 0 && m_node_dynamic_dims[node->src[0]] != -1) {
-                    m_node_dynamic_dims[node] = 2;
-                }
-                break;
-            }
-            if (m_node_dynamic_dims[node->src[0]] != -1) {
-                auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
-                auto dynamic_dim_value = node->src[0]->ne[dynamic_dim_idx];
-                auto dynamic_dim_stride =
-                    node->src[0]->nb[dynamic_dim_idx] / ggml_type_size(node->src[0]->type) * ggml_type_size(node->type);
-                // Size-1 axes can share a stride (a graph captured with one token, or a single KV head);
-                // prefer the matching axis that keeps the source extent, then one that is not size 1.
-                for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                    if (node->nb[i] != dynamic_dim_stride) {
-                        continue;
-                    }
-                    if (m_node_dynamic_dims[node] == -1 ||
-                        (node->ne[m_node_dynamic_dims[node]] == 1 && node->ne[i] > 1)) {
-                        m_node_dynamic_dims[node] = i;
-                    }
-                    if (node->ne[i] == dynamic_dim_value) {
-                        m_node_dynamic_dims[node] = i;
-                        break;
-                    }
-                }
-                if (m_node_dynamic_dims[node] != -1 && dynamic_dim_value != node->ne[m_node_dynamic_dims[node]] &&
-                    !is_kvcache(node->src[0], node)) {
-                    m_node_dynamic_dims[node] = -1;
-                    // an empty view, e.g. the extra states of a single-slot recurrent cache, always mismatches
-                    if (ggml_nelements(node) > 0) {
-                        GGML_LOG_WARN("ggml-openvino: dynamic dim value mismatch for VIEW node '%s', src[0]: '%s'\n",
-                                      node->name, node->src[0]->name);
-                    }
-                }
-            }
-            break;
-        }
-        case GGML_OP_TRANSPOSE:
-        case GGML_OP_RESHAPE: {
-            if (is_same_shape(node->src[0], node)) {
-                m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
-                break;
-            }
-            // RESHAPE requires src[0] to be contiguous, so both src and result
-            // have standard compact strides: nb[i] = type_size * prod(ne[0..i-1]).
-            // Match src->nb[dynamic_dim] against result->nb[i] to find the output
-            // dimension whose flat-memory boundary aligns with the source dynamic
-            // boundary. This is unambiguous (result strides are strictly monotone)
-            // and handles merged-lower-dim cases that ne-value matching misses.
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[0]] != -1) {
-                auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
-                auto dynamic_dim_stride = node->src[0]->nb[dynamic_dim_idx];
-                for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                    if (node->nb[i] == dynamic_dim_stride && node->ne[i] == node->src[0]->ne[dynamic_dim_idx]) {
-                        m_node_dynamic_dims[node] = i;
-                        break;
-                    }
-                }
-                if (m_node_dynamic_dims[node] == -1) {
-                    GGML_LOG_WARN("ggml-openvino: cannot determine dynamic dim for RESHAPE node '%s'\n", node->name);
-                }
-            }
-            break;
-        }
-        case GGML_OP_FLASH_ATTN_EXT: {
-            // Output shape is hard-coded in ggml_flash_attn_ext as:
-            //   ne = { v->ne[0], q->ne[2], q->ne[1], q->ne[3] }
-            // i.e. output dim 0 <- v dim 0 (head_size, static)
-            //      output dim 1 <- q dim 2 (n_heads,   static)
-            //      output dim 2 <- q dim 1 (n_tokens,  potentially dynamic)
-            //      output dim 3 <- q dim 3 (batch,     static)
-            // Using the fixed q-dim -> output-dim mapping table.
-            // q is src[0]; the mapping from q's dynamic dim to the output dim is:
-            //   q dim 1 -> output dim 2
-            //   q dim 2 -> output dim 1
-            //   q dim 3 -> output dim 3
-            //   q dim 0 -> output dim 0  (head_size axis, unlikely to be dynamic)
-            constexpr int q_to_out[GGML_MAX_DIMS] = {0, 2, 1, 3};
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[0]] != -1) {
-                auto q_dynamic_dim = m_node_dynamic_dims[node->src[0]];
-                m_node_dynamic_dims[node] = q_to_out[q_dynamic_dim];
-            }
-            break;
-        }
-        case GGML_OP_CONT:
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[0]] != -1) {
-                auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
-                if (ggml_are_same_shape(node, node->src[0])) {
-                    m_node_dynamic_dims[node] = dynamic_dim_idx;
-                } else {
-                    size_t src_logical_nb[GGML_MAX_DIMS];
-                    src_logical_nb[0] = ggml_type_size(node->src[0]->type);
-                    src_logical_nb[1] = src_logical_nb[0] * (node->src[0]->ne[0] / ggml_blck_size(node->src[0]->type));
-                    for (int i = 2; i < GGML_MAX_DIMS; i++) {
-                        src_logical_nb[i] = src_logical_nb[i - 1] * node->src[0]->ne[i - 1];
-                    }
-
-                    auto dynamic_dim_stride = src_logical_nb[dynamic_dim_idx] / ggml_type_size(node->src[0]->type) *
-                                              ggml_type_size(node->type);
-                    int matched_dim_count = 0;
-                    int first_matched_dim = -1;
-                    for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                        if (node->nb[i] == dynamic_dim_stride && node->ne[i] == node->src[0]->ne[dynamic_dim_idx]) {
-                            if (first_matched_dim == -1) {
-                                first_matched_dim = i;
-                            }
-                            m_node_dynamic_dims[node] = i;
-                            matched_dim_count++;
-                        }
-                    }
-                    if (matched_dim_count > 1 && node->src[0]->ne[dynamic_dim_idx] == 1) {
-                        // Single-token capture: every trailing dim is size 1 with the same stride, so
-                        // the match is ambiguous. The lowest index is the real axis; the rest are
-                        // ggml's size-1 padding. Bailing out here would bake the captured token count
-                        // into the static prefill model, which then runs with a different one.
-                        m_node_dynamic_dims[node] = first_matched_dim;
-                    } else if (matched_dim_count != 1) {
-                        m_node_dynamic_dims[node] = -1;
-                        GGML_LOG_WARN("ggml-openvino: cannot determine dynamic dim for CONT node '%s', src[0]: '%s'\n",
-                                      node->name, node->src[0]->name);
-                    }
-                }
-            }
-            break;
-        case GGML_OP_CONCAT:
-            m_node_dynamic_dims[node] = -1;
+        if (m_node_dynamic_dims[node->src[0]] != -1) {
+            auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
+            auto dynamic_dim_value = node->src[0]->ne[dynamic_dim_idx];
+            auto dynamic_dim_stride =
+                node->src[0]->nb[dynamic_dim_idx] / ggml_type_size(node->src[0]->type) * ggml_type_size(node->type);
+            // Size-1 axes can share a stride (a graph captured with one token, or a single KV head);
+            // prefer the matching axis that keeps the source extent, then one that is not size 1.
             for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                if (node->src[0]->ne[i] != node->ne[i]) {
+                if (node->nb[i] != dynamic_dim_stride) {
+                    continue;
+                }
+                if (m_node_dynamic_dims[node] == -1 ||
+                    (node->ne[m_node_dynamic_dims[node]] == 1 && node->ne[i] > 1)) {
+                    m_node_dynamic_dims[node] = i;
+                }
+                if (node->ne[i] == dynamic_dim_value) {
                     m_node_dynamic_dims[node] = i;
                     break;
                 }
             }
-            break;
-        case GGML_OP_SSM_CONV:
-        case GGML_OP_GATED_DELTA_NET:
-            m_node_dynamic_dims[node] = 1;
-            break;
-        case GGML_OP_RMS_NORM:
-        case GGML_OP_L2_NORM:
-        case GGML_OP_NORM:
-        case GGML_OP_ADD:
-        case GGML_OP_SUB:
-        case GGML_OP_GLU:
-        case GGML_OP_ROPE:
-        case GGML_OP_SCALE:
-        case GGML_OP_SOFT_MAX:
-        case GGML_OP_ARGSORT:
-        case GGML_OP_ADD_ID:
-        case GGML_OP_UNARY:
-        case GGML_OP_CUMSUM:
-        case GGML_OP_FILL:
-        case GGML_OP_SET:
-        case GGML_OP_DIAG:
-        case GGML_OP_TRI:
-        case GGML_OP_DUP:
-        // Shape-preserving elementwise ops: the dynamic dim is unchanged from src[0].
-        // DIV/CLAMP are used in the MoE routing-weight normalization
-        // (sum_rows -> clamp -> div). If they are left untracked here the dynamic
-        // (token) dim is lost there, the captured prefill token count gets baked into
-        // the downstream reshapes, and every decoder layer after layer 0 turns static
-        // (which then triggers the GPU in-place-concat KV-cache corruption).
-        case GGML_OP_DIV:
-        case GGML_OP_CLAMP:
-        case GGML_OP_PAD:
-        // Element-wise math (e.g. the squared-ReLU FFN uses SQR), ROLL and UPSCALE keep the dynamic extent.
-        case GGML_OP_SQR:
-        case GGML_OP_SQRT:
-        case GGML_OP_LOG:
-        case GGML_OP_SIN:
-        case GGML_OP_COS:
-        case GGML_OP_ROLL:
-        case GGML_OP_UPSCALE:
+            if (m_node_dynamic_dims[node] != -1 && dynamic_dim_value != node->ne[m_node_dynamic_dims[node]] &&
+                !is_kvcache(node->src[0], node)) {
+                m_node_dynamic_dims[node] = -1;
+                // an empty view, e.g. the extra states of a single-slot recurrent cache, always mismatches
+                if (ggml_nelements(node) > 0) {
+                    GGML_LOG_WARN("ggml-openvino: dynamic dim value mismatch for VIEW node '%s', src[0]: '%s'\n",
+                                  node->name, node->src[0]->name);
+                }
+            }
+        }
+        return true;
+    }
+    case GGML_OP_TRANSPOSE:
+    case GGML_OP_RESHAPE: {
+        if (is_same_shape(node->src[0], node)) {
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
-            break;
-        case GGML_OP_TOP_K:
-            // ne[0] becomes k; the other axes are kept.
-            m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] > 0 ? m_node_dynamic_dims[node->src[0]] : -1;
-            break;
-        case GGML_OP_POOL_2D:
-            // Pooling resizes ggml axes 0 and 1 only.
-            m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] >= 2 ? m_node_dynamic_dims[node->src[0]] : -1;
-            break;
-        case GGML_OP_REPEAT:
-            // REPEAT's output shape is supplied by src[1]. Keep a varying repeat factor as a
-            // runtime shape operand instead of freezing the captured ratio into an attribute.
-            if (node->src[1] != nullptr) {
-                m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
-            } else {
-                // ggml_repeat_4d has no shape operand: the source's dynamic axis survives only if it is
-                // not tiled.
-                const int src_dim = m_node_dynamic_dims[node->src[0]];
-                m_node_dynamic_dims[node] =
-                    src_dim >= 0 && node->src[0]->ne[src_dim] == node->ne[src_dim] ? src_dim : -1;
+            return true;
+        }
+        // RESHAPE requires a contiguous src[0], so the stride of the source dynamic dim matches one result dim.
+        if (m_node_dynamic_dims[node->src[0]] != -1) {
+            auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
+            auto dynamic_dim_stride = node->src[0]->nb[dynamic_dim_idx];
+            for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                if (node->nb[i] == dynamic_dim_stride && node->ne[i] == node->src[0]->ne[dynamic_dim_idx]) {
+                    m_node_dynamic_dims[node] = i;
+                    break;
+                }
             }
-            break;
-        case GGML_OP_SUM_ROWS:
-            // SUM_ROWS reduces ggml axis 0 to size 1 and preserves all other axes, so the
-            // dynamic dim is preserved unless it was axis 0 (then it is summed away).
-            m_node_dynamic_dims[node] =
-                (m_node_dynamic_dims[node->src[0]] == 0) ? -1 : m_node_dynamic_dims[node->src[0]];
-            break;
-        case GGML_OP_MUL_MAT_ID:
-        case GGML_OP_SOLVE_TRI:
+            if (m_node_dynamic_dims[node] == -1) {
+                GGML_LOG_WARN("ggml-openvino: cannot determine dynamic dim for RESHAPE node '%s'\n", node->name);
+            }
+        }
+        return true;
+    }
+    case GGML_OP_CONCAT:
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            if (node->src[0]->ne[i] != node->ne[i]) {
+                m_node_dynamic_dims[node] = i;
+                break;
+            }
+        }
+        return true;
+    case GGML_OP_SSM_CONV:
+        m_node_dynamic_dims[node] = 1;
+        return true;
+    case GGML_OP_TOP_K:
+        // ne[0] becomes k; the other axes are kept.
+        m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] > 0 ? m_node_dynamic_dims[node->src[0]] : -1;
+        return true;
+    case GGML_OP_POOL_2D:
+        // Pooling resizes ggml axes 0 and 1 only.
+        m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] >= 2 ? m_node_dynamic_dims[node->src[0]] : -1;
+        return true;
+    case GGML_OP_REPEAT:
+        // REPEAT's output shape is supplied by src[1]. Keep a varying repeat factor as a
+        // runtime shape operand instead of freezing the captured ratio into an attribute.
+        if (node->src[1] != nullptr) {
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
-            break;
-        case GGML_OP_CPY:
-        case GGML_OP_SET_ROWS:
-        case GGML_OP_SUM:
-        case GGML_OP_MEAN:
-            m_node_dynamic_dims[node] = -1;
-            break;
-        case GGML_OP_IM2COL: {
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[1]] != -1) {
-                const bool is_2D = node->op_params[6] == 1;
-                const int src_dyn = m_node_dynamic_dims[node->src[1]];
-                if (is_2D) {
-                    if (src_dyn == 0) {
-                        m_node_dynamic_dims[node] = 1;  // IW -> OW
-                    } else if (src_dyn == 1) {
-                        m_node_dynamic_dims[node] = 2;  // IH -> OH
-                    } else if (src_dyn == 3) {
-                        m_node_dynamic_dims[node] = 3;  // N  -> N
-                    }
-                } else {
-                    if (src_dyn == 0) {
-                        m_node_dynamic_dims[node] = 1;  // IW -> OW
-                    } else if (src_dyn == 2) {
-                        m_node_dynamic_dims[node] = 2;  // N  -> N  (1D: b->ne[2] is the batch/channel dim)
-                    }
-                }
-                if (m_node_dynamic_dims[node] != -1) {
-                    OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
-                                    "Dynamic dim value mismatch for IM2COL node: " + std::string(node->name) +
-                                        " and its src[1]: " + std::string(node->src[1]->name));
-                }
-            }
-            break;
+        } else {
+            // ggml_repeat_4d has no shape operand: the source's dynamic axis survives only if it is
+            // not tiled.
+            const int src_dim = m_node_dynamic_dims[node->src[0]];
+            m_node_dynamic_dims[node] =
+                src_dim >= 0 && node->src[0]->ne[src_dim] == node->ne[src_dim] ? src_dim : -1;
         }
-        case GGML_OP_IM2COL_3D: {
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[1]] != -1) {
-                const int src_dyn = m_node_dynamic_dims[node->src[1]];
-                if (src_dyn == 0) {
-                    m_node_dynamic_dims[node] = 1;  // IW -> OW
-                } else if (src_dyn == 1) {
-                    m_node_dynamic_dims[node] = 2;  // IH -> OH
-                } else if (src_dyn == 3) {
-                    m_node_dynamic_dims[node] = 3;  // N  -> N
-                }
-                if (m_node_dynamic_dims[node] != -1) {
-                    OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
-                                    "Dynamic dim value mismatch for IM2COL_3D node: " + std::string(node->name) +
-                                        " and its src[1]: " + std::string(node->src[1]->name));
-                }
-            }
-            break;
-        }
-        default:
-            // Record "no tracked dynamic axis" explicitly. Consumers read this map with operator[], which
-            // would otherwise insert 0 (= dynamic ggml axis 0) for an op that never wrote an entry.
-            m_node_dynamic_dims[node] = -1;
-            GGML_LOG_DEBUG("ggml-openvino: compute_node_dynamic_dims: unhandled op %s for node '%s'\n",
-                           ggml_op_name(node->op), node->name);
-            break;
-        }
-    };
-
-    for (int i = 0; i < m_cgraph->n_nodes; i++) {
-        ggml_tensor * node = m_cgraph->nodes[i];
-        visit_node(visit_node, node);
+        return true;
+    case GGML_OP_SOLVE_TRI:
+        m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
+        return true;
+    case GGML_OP_SSM_SCAN:
+    case GGML_OP_SET_ROWS:
+    case GGML_OP_MEAN:
+    case GGML_OP_POOL_1D:
+        return true;
+    default:
+        return false;
     }
 }

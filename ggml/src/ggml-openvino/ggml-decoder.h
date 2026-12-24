@@ -808,8 +808,17 @@ protected:
     virtual std::string node_op_type(const ggml_tensor * node) const { return compute_op_type(node); }
 
     // Infer and propagate the dynamic (token-count) dimension of every tensor of the graph into m_node_dynamic_dims.
-    // A frontend whose translators publish other output layouts may track the dimension differently.
-    virtual void compute_node_dynamic_dims();
+    void compute_node_dynamic_dims();
+
+    // Dynamic dim of `src` when it is a graph input of `node` with a known dim, -1 to visit the sources of `src`.
+    virtual int graph_input_dynamic_dim(const ggml_tensor * src, const ggml_tensor * node) const;
+
+    // Sets m_node_dynamic_dims[node] when the frontend publishes another output layout for the op, after its sources
+    // are visited. Returns false to use the shared rule.
+    virtual bool frontend_node_dynamic_dim(ggml_tensor * node) {
+        GGML_UNUSED(node);
+        return false;
+    }
 
     // Called once the model inputs are known, before the op cases and the outputs are computed.
     virtual void on_model_inputs_computed() {}

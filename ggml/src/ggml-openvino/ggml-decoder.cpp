@@ -2243,6 +2243,26 @@ std::string GgmlOvDecoder::compute_op_type(const ggml_tensor * node) {
     }
 }
 
+int GgmlOvDecoder::graph_input_dynamic_dim(const ggml_tensor * src, const ggml_tensor * node) const {
+    if (is_inp_tok(src, node) || is_inp_pos(src, node) || is_get_rows_input_idx(src, node)) {
+        return 0;
+    }
+    if (is_inp_scale_rows(src, node) || is_inp_embd_leaf(src, node)) {
+        return 1;
+    }
+    if (!m_is_static && is_activation_input(src, node)) {
+        return 1;
+    }
+    // a view of a model weight (BERT's token type row) has no token dim
+    if (node->op == GGML_OP_VIEW && src->op == GGML_OP_NONE && !is_stateful() && !m_model_is_splitted &&
+        !(src->buffer != nullptr && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+        return 1;
+    }
+    if (is_inp_embd_2d(src, node)) {
+        return 1;
+    }
+    return -1;
+}
 
 void GgmlOvDecoder::compute_node_dynamic_dims() {
     auto visit_node = [&](auto && self, ggml_tensor * node) -> void {
@@ -2262,29 +2282,15 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             if (src == nullptr) {
                 continue;
             }
-            if (is_inp_tok(src, node) || is_inp_pos(src, node) || is_get_rows_input_idx(src, node)) {
-                m_node_dynamic_dims[src] = 0;
-                continue;
-            }
-            if (is_inp_scale_rows(src, node) || is_inp_embd_leaf(src, node)) {
-                m_node_dynamic_dims[src] = 1;
-                continue;
-            }
-            if (!m_is_static && is_activation_input(src, node)) {
-                m_node_dynamic_dims[src] = 1;
-                continue;
-            }
-            // a view of a model weight (BERT's token type row) has no token dim
-            if (node->op == GGML_OP_VIEW && src->op == GGML_OP_NONE && !is_stateful() && !m_model_is_splitted &&
-                !(src->buffer != nullptr && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
-                m_node_dynamic_dims[src] = 1;
-                continue;
-            }
-            if (is_inp_embd_2d(src, node)) {
-                m_node_dynamic_dims[src] = 1;
+            const int input_dim = graph_input_dynamic_dim(src, node);
+            if (input_dim != -1) {
+                m_node_dynamic_dims[src] = input_dim;
                 continue;
             }
             self(self, src);
+        }
+        if (frontend_node_dynamic_dim(node)) {
+            return;
         }
         switch (node->op) {
         case GGML_OP_NONE:
