@@ -1317,7 +1317,7 @@ std::pair<std::vector<int64_t>, std::vector<std::string>> GgmlOvGgufDecoder::des
 // The frontend's translators publish other output layouts than the in-tree translator for these ops (e.g.
 // GATED_DELTA_NET and CONCAT), and the frontend derives slice and reshape attributes from the dims (describe_view,
 // "reshape_target", "output_dynamic_axis").
-int GgmlOvGgufDecoder::graph_input_dynamic_dim(const ggml_tensor * src, const ggml_tensor * node) const {
+std::optional<int> GgmlOvGgufDecoder::graph_input_dynamic_dim(const ggml_tensor * src, const ggml_tensor * node) const {
     if (is_inp_tok(src, node) || is_inp_pos(src, node) || is_output_idx(src, node)) {
         return 0;
     }
@@ -1328,7 +1328,7 @@ int GgmlOvGgufDecoder::graph_input_dynamic_dim(const ggml_tensor * src, const gg
         !m_model_is_splitted) {
         return 1;
     }
-    return -1;
+    return std::nullopt;
 }
 
 bool GgmlOvGgufDecoder::frontend_node_dynamic_dim(ggml_tensor * node) {

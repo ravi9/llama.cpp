@@ -146,14 +146,14 @@ These variables turn off or tune NPU-specific optimizations.
 | `GGML_OPENVINO_GDN_Q_SCALE` | NPU | Float | `64` | Factor of the GDN q pre-scaling. `0` or a negative value turns it off. See the notes. |
 | `GGML_OPENVINO_NPU_FAST_MASK` | NPU | Boolean | `1` | Write the prefill attention mask into the input tensor, with no intermediate copy. See the notes. |
 | `GGML_OPENVINO_NPU_L0_HOST_TENSORS` | NPU | Boolean | `1` | Keep the buffers that the backend allocates (weights, KV cache, compute) in Level Zero host memory. See the notes. |
-| `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK` | NPU | Integer | `64` | MoE models: tokens per expert call in prefill (`NPUW_MOE_TOKEN_CHUNK_SIZE`). Zero or less means the default. See the notes. |
+| `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK` | NPU | Integer | `0`, or `64` with a cache | MoE models: tokens per expert call in prefill (`NPUW_MOE_TOKEN_CHUNK_SIZE`). `0`: NPUW compiles 8 sizes (16 to 512) and picks one per expert call. A positive value compiles that one size. Zero or less means the default. See the notes. |
 
 Notes:
 
 - `GGML_OPENVINO_GDN_Q_SCALE`: the pre-scaling keeps the GDN output above the FP16 flush-to-zero floor of the NPU. Positive values below `64` are raised to `64`.
 - `GGML_OPENVINO_NPU_FAST_MASK` does not change the result.
 - `GGML_OPENVINO_NPU_L0_HOST_TENSORS`: the plugin reads Level Zero host memory without an extra copy. If the Level Zero allocation fails, the backend uses plain RAM, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on. With `GGML_OPENVINO_RELEASE_WEIGHTS=1`, the weight buffers do not use Level Zero host memory.
-- `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK`: an expert with more tokens than the chunk runs in several calls, and an expert with fewer tokens runs one padded call. `NPUW_MOE_TOKEN_CHUNK_SIZE` in `GGML_OPENVINO_NPU_CONFIG` takes precedence.
+- `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK`: with a positive value, an expert with more tokens than the chunk runs in several calls, and an expert with fewer tokens runs one padded call. With `0`, NPUW picks for each call the smallest size that covers the tokens the expert has left, so there is less padding. It compiles 8 models instead of 1, so the first prefill compile can take longer. With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` or `GGML_OPENVINO_CACHE_DIR`, the default is `64`: with the `DRIVER` compiler, inference fails when the 8 sizes come from a cache. The value is part of the compiled model cache key. `NPUW_MOE_TOKEN_CHUNK_SIZE` in `GGML_OPENVINO_NPU_CONFIG` takes precedence.
 
 ## Memory optimization
 
@@ -278,7 +278,7 @@ Notes:
 - `NPU_COMPILER_TYPE`: models with `GATED_DELTA_NET` layers (Qwen3.5) compile with `PLUGIN` unless the user sets this property.
 - `GGML_OPENVINO_CACHE_DIR` sets only `NPUW_CACHE_DIR` on the NPU, and the backend keeps the default `CACHE_MODE`. With `CACHE_MODE=OPTIMIZE_SIZE`, the NPU plugin compiles the NPUW parts with weights separation, which fails for them.
 - With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: no `CACHE_DIR` and no `CACHE_MODE`, `ENABLE_WEIGHTLESS=YES` at compilation, and `NPUW_WEIGHTS_BANK` names a bank of the model (`ggml-wl-model-<fingerprint>` or `ggml-wl-shared-<fingerprints>`). This overrides the same properties in `GGML_OPENVINO_NPU_CONFIG`.
-- Graphs without a KV cache compile without NPUW: the backend removes `NPU_USE_NPUW` and the `NPUW_*` keys for them.
+- Graphs without a KV cache, such as the Gemma 4 vision encoder, compile without NPUW by default. After removing `NPU_USE_NPUW` and the `NPUW_*` keys, the backend applies `GGML_OPENVINO_NPU_ENCODER_CONFIG` (`KEY=VALUE,...`) to these graphs only. For example, `GGML_OPENVINO_NPU_ENCODER_CONFIG=NPU_COMPILER_TYPE=PLUGIN` changes the encoder compiler without changing the language model.
 - Compiled model cache on the NPU: see [NPU: gemma-4 E2B example](COOKBOOK.md#npu-gemma-4-e2b-example).
 
 Graphs with a MoE block (softmax router and SwiGLU experts, translated into the batched form that NPUW recognizes) also get the properties below, and `NPUW_UNFOLD_IREQS=NO`. They make NPUW run only the routed experts, with the router on the host (the `HOST_ROUTED` mode of `NPUW_LLM_*_MOE_HINT`). `GGML_OPENVINO_NPU_CONFIG` can change them. The decode graph with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1` is an exception: see its note in [Experimental options](#experimental-options).
@@ -289,7 +289,7 @@ Graphs with a MoE block (softmax router and SwiGLU experts, translated into the 
 | `NPUW_ONLINE_ISOLATE` | String | `MOE` added | empty | Isolate the experts into their own functions. Added to a value that is already set. |
 | `NPUW_ONLINE_KEEP_BLOCKS_TAGGED` | String | `expert` added | empty | Keep the isolated experts even below the repeating-block threshold. |
 | `NPUW_ONLINE_KEEP_BLOCK_SIZE` | Integer | `4` | `10` | Smallest repeating block that is kept. |
-| `NPUW_MOE_TOKEN_CHUNK_SIZE` | Integer | `64` | `0` | Tokens per expert call in prefill, from `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK`. `0` compiles 8 sizes (16 to 512); one size uses less memory. |
+| `NPUW_MOE_TOKEN_CHUNK_SIZE` | Integer | `0`, or `64` with a cache | `0` | Tokens per expert call in prefill, from `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK`. `0` compiles 8 sizes (16 to 512) and picks one per call; a positive value compiles one size, which uses less memory. |
 | `NPUW_MOE_POOL_SIZE` | Integer | `0` | `8` | Infer requests per MoE layer kept for decode, each bound to a set of experts. |
 
 Notes:

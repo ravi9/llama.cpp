@@ -292,7 +292,8 @@ bool ggml_openvino_moe_tiled_enabled();
 // a power of 2 in [2, 128], default 16.
 int ggml_openvino_gdn_decompose_chunk();
 
-// Tokens per expert call in the NPU MoE prefill (NPUW_MOE_TOKEN_CHUNK_SIZE): GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK, default 64.
+// Tokens per expert call in the NPU MoE prefill (NPUW_MOE_TOKEN_CHUNK_SIZE): GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK when it is positive.
+// Default: 64 with a cache directory, otherwise 0 (NPUW compiles 8 sizes, 16 to 512, and picks one per call).
 int ggml_openvino_npu_moe_token_chunk();
 
 // Largest single memory object the device can allocate, SIZE_MAX when there is no known limit

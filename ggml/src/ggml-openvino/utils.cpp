@@ -75,6 +75,30 @@ static int kv_storage_rows(const ggml_cgraph * cgraph) {
     return static_cast<int>(rows);
 }
 
+// The language layers share the K write indices. Unlike V indices, these are row numbers even with -fa off.
+static int64_t kv_max_write_row(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_SET_ROWS || !node->view_src || strncmp(node->view_src->name, "cache_k_l", 9) != 0) {
+            continue;
+        }
+        const auto * idx = node->src[1];
+        if (!idx || !idx->data || !idx->buffer || !ggml_backend_buffer_is_host(idx->buffer) ||
+            !ggml_is_contiguous(idx) || ggml_nelements(idx) == 0) {
+            continue;
+        }
+        if (idx->type == GGML_TYPE_I64) {
+            const auto * rows = static_cast<const int64_t *>(idx->data);
+            return *std::max_element(rows, rows + ggml_nelements(idx));
+        }
+        if (idx->type == GGML_TYPE_I32) {
+            const auto * rows = static_cast<const int32_t *>(idx->data);
+            return *std::max_element(rows, rows + ggml_nelements(idx));
+        }
+    }
+    return -1;
+}
+
 std::optional<ov::Tensor> try_make_kv_sliced_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                                                     const std::string & name,
                                                     const ggml_tensor * ggml_tensor) {
@@ -817,6 +841,14 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
     // A view bound as an input of its own (a slice of a tensor owned by another split) shares its root's extra, which
     // describes the whole root rather than the slice, so it is bound from its own data and extent below.
     const bool external_view = ggml_decoder->is_external_view_input(ggml_tensor);
+    // A graph may start at the consumer of a layout alias. Its cached dense tensor
+    // describes the original storage, not the order expected by the consumer.
+    const bool permuted_input = (ggml_tensor->op == GGML_OP_TRANSPOSE || ggml_tensor->op == GGML_OP_PERMUTE) &&
+                                ggml_tensor->data != nullptr && ggml_blck_size(ggml_tensor->type) == 1;
+    if ((ggml_decoder->is_splited_model() || permuted_input || external_view) && !ggml_is_contiguous(ggml_tensor)) {
+        return make_contiguous_split_input_tensor(ggml_tensor, GgmlOvDecoder::get_shape(ggml_tensor));
+    }
+
     if (ggml_tensor->extra != nullptr && !ggml_decoder->is_splited_model() && !external_view) {
         auto * extra_base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
         if (extra_base->type == ggml_openvino_extra_base::Type::TENSOR) {
@@ -843,10 +875,6 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
         input_shape = GgmlOvDecoder::get_shape(ggml_tensor->view_src);
     } else {
         input_shape = GgmlOvDecoder::get_shape(ggml_tensor);
-    }
-
-    if ((ggml_decoder->is_splited_model() || external_view) && !ggml_is_contiguous(ggml_tensor)) {
-        return make_contiguous_split_input_tensor(ggml_tensor, input_shape);
     }
 
     // A graph input may legitimately be left unallocated (data == nullptr, no buffer): llama.cpp
@@ -917,6 +945,13 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
 // Rows |first|..|first + count| of a host-gathered table (GGML_OPENVINO_NPU_HOST_GATHER), dequantized from the raw
 // ggml table into a [1, 1, padded, row] f32 tensor. Padded rows repeat the last valid row; their outputs are unused.
 static ov::Tensor make_host_rows_tensor(const ggml_tensor * node, size_t first, size_t count, size_t padded) {
+    // The per-layer Add broadcasts this row. Neither a later chunk nor a KV-only output row advances the ID.
+    if (GgmlOvDecoder::is_inp_tok_broadcast(node->src[1], node)) {
+        first = 0;
+        count = padded = 1;
+    }
+    const size_t n_ids = node->src[1]->ne[0];
+    GGML_ASSERT(count > 0 && first < n_ids && count <= n_ids - first);
     const ggml_tensor * table = node->src[0];
     const auto * ids = static_cast<const int32_t *>(node->src[1]->data);
     const size_t row = table->ne[0];
@@ -945,6 +980,10 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
     }
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
     const auto * op = ggml_decoder->get_tensor_used_op_cached(ggml_tensor);
+
+    if (GgmlOvDecoder::is_inp_tok_broadcast(ggml_tensor, op)) {
+        return get_ov_input_tensor(ggml_decoder, param_name);
+    }
 
     if (!ggml_decoder->get_model_params().is_cacheless_attn &&
         (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) || GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ||
@@ -1098,17 +1137,25 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
     const auto * op = ggml_decoder->get_tensor_used_op_cached(ggml_tensor);
 
+    if (GgmlOvDecoder::is_inp_tok_broadcast(ggml_tensor, op)) {
+        return get_ov_input_tensor(ggml_decoder, param_name);
+    }
+
     if (!ggml_decoder->get_model_params().is_cacheless_attn &&
         GgmlOvDecoder::is_inp_pos(ggml_tensor, op) && GgmlOvDecoder::get_inp_pos_n_planes(op) > 1) {
-        // IMROPE: inp_pos stacks n_planes (t/h/w/e) position planes, each of length
-        // input_len; pad every plane independently so they stay aligned to chunk_size.
+        // As in decode, the stacked position planes are spaced by the tensor's physical row count.
+        // Pad each plane independently. Cacheless encoders bind the original tensor unchanged.
         const int n_planes = GgmlOvDecoder::get_inp_pos_n_planes(op);
+        const size_t plane_len = ggml_tensor->ne[0] / n_planes;
+        const size_t chunk_start = chunk_index * chunk_size;
+        if (ggml_tensor->ne[0] % n_planes != 0 || chunk_start >= input_len || input_len > plane_len) {
+            throw std::runtime_error("Invalid multi-plane position input for " + param_name);
+        }
         const size_t element_size = ggml_type_size(ggml_tensor->type);
         ov::Shape input_shape = {1, 1, 1, (size_t) n_planes * chunk_size};
         ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape);
         for (int p = 0; p < n_planes; p++) {
-            const char * src =
-                (const char *) ggml_tensor->data + (p * input_len + chunk_index * chunk_size) * element_size;
+            const char * src = static_cast<const char *>(ggml_tensor->data) + (p * plane_len + chunk_start) * element_size;
             char * dst = (char *) input_tensor.data() + p * chunk_size * element_size;
             std::memcpy(dst, src, chunk_valid_size * element_size);
             if (chunk_pad_size > 0) {
@@ -1257,10 +1304,6 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
                                const std::string & device,
                                const ov::AnyMap & config,
                                ov_compiled_model_cache & cache) {
-    if (cgraph->n_nodes == 1 && (cgraph->nodes[0]->op == GGML_OP_NONE || cgraph->nodes[0]->op == GGML_OP_VIEW)) {
-        return GGML_STATUS_SUCCESS;
-    }
-
     std::unique_lock<std::mutex> compile_lock(cache.mutex);
     bool naive = true;
     auto model_weights = GgmlOvDecoder::create_weight_nodes(cgraph, naive);
@@ -1308,12 +1351,10 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
         infer_request->set_input_tensor(i, input_tensor);
     }
 
-    // Use get_output_tensor + memcpy instead of set_output_tensor to avoid memory overwritten
-    // when i/o buffer overlaps, e.g. the cgraph is a single PERMUTE
-
+    // Defer writeback until inference finishes because input and output buffers can overlap.
     infer_request->infer();
 
-    // Copy the results back in graph order. Every node is a model output on this path, and ggml-alloc gives the
+    // Copy the results back in graph order. Every computed node is a model output here, and ggml-alloc gives the
     // memory of a node to a later node once nothing reads it (in whisper's conv graph both IM2COL results and
     // the final GELU share memory). Copied in name order, a dead intermediate overwrote the live result. A result
     // that is the view_src of later nodes (an in-place write) takes the position of the last of them.
@@ -1321,7 +1362,7 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         write_pos[node] = i;
-        if (node->view_src != nullptr) {
+        if (node->view_src != nullptr && !ggml_op_is_empty(node->op)) {
             write_pos[node->view_src] = i;
         }
     }
@@ -1832,7 +1873,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 if (r_ctx->stateful) {
                     r_ctx->clear_caches_locked();
                 }
-                entry = r_ctx->add_locked(key);
+                entry = r_ctx->add_locked(key, is_static);
             }
         } else {
             auto mutex = std::make_shared<std::mutex>();
@@ -3328,12 +3369,12 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     const bool prefill_window_aligned = decode_bucket > 0 && !ggml_openvino_npu_kv_head_major_enabled();
     if (decode_bucket > 0 && m_params.ctx_per_seq > 0) {
         const int last_pos = static_cast<const int32_t *>(inp_pos->data)[std::max<int64_t>(input_tokens, 1) - 1];
-        const int needed = last_pos + (is_prefill ? 2 : 1);
-        decode_window = decode_bucket;
-        while (decode_window < needed && decode_window < m_params.ctx_per_seq) {
-            decode_window *= 2;
-        }
-        decode_window = std::min(decode_window, m_params.ctx_per_seq);
+        // With M-RoPE an image advances the position by max(width, height), but writes one KV row per token.
+        // Account for those rows even on the text steps following the image. Prefill also writes a padding row.
+        const int64_t last_row = inp_pos->ne[0] > input_tokens ? kv_max_write_row(cgraph) : -1;
+        const int64_t needed = std::max<int64_t>(last_pos, last_row) + (is_prefill ? 2 : 1);
+        const int rows = static_cast<int>(std::min<int64_t>(needed, m_params.ctx_per_seq));
+        decode_window = ggml_openvino_static_kv_window(rows, m_params.ctx_per_seq, decode_bucket);
         if (ggml_openvino_npu_kv_head_major_enabled()) {
             // Head-major KV is bound whole, so prefill and decode both use the window of the storage capacity.
             decode_window = std::min(std::max(decode_window, kv_storage_rows(cgraph)), m_params.ctx_per_seq);
@@ -3360,7 +3401,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
         entry = r_ctx->find_locked(key);
         if (!entry) {
-            entry = r_ctx->add_locked(key);
+            entry = r_ctx->add_locked(key, is_static);
         }
     } else {
         entry = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());
@@ -3808,7 +3849,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
 
     // The compiled models hold their own copy of the weights, so drop the host copy. A new compile writes it again
     // from the model file first (static_load_variants). Releasing in the call that compiled keeps the cost in the load.
-    if (ggml_openvino_npu_release_weights_enabled()) {
+    if (!cache_hit && ggml_openvino_npu_release_weights_enabled()) {
         std::lock_guard<std::mutex> compile_lock(r_ctx->compiled_cache->mutex);
         ggml_openvino_release_weight_buffers();
     }
@@ -3889,6 +3930,16 @@ enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) 
         std::shared_ptr<ov_runtime_context> r_ctx = std::static_pointer_cast<ov_runtime_context>(ctx->runtime_context);
         std::lock_guard<std::mutex> execution_lock(r_ctx->execution_mutex);
         cgraph = get_compute_graph(cgraph, *r_ctx, !is_static && !r_ctx->stateful);
+
+        // Layout-only splits have no results to compile. Quantized KV permutations
+        // still need the decoder's cross-backend flash attention check.
+        const auto layout_only = [](const ggml_tensor * node) {
+            return ggml_op_is_empty(node->op) &&
+                   !(node->op == GGML_OP_PERMUTE && GgmlOvDecoder::is_quantized_kvcache(node->view_src));
+        };
+        if (std::all_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, layout_only)) {
+            return GGML_STATUS_SUCCESS;
+        }
 
         return is_static ? ov_graph_compute_static(cgraph, r_ctx) : ov_graph_compute_dynamic(cgraph, r_ctx);
     } catch (const ov::Exception & e) {

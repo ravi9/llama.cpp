@@ -491,6 +491,13 @@ public:
         return op->op == GGML_OP_GET_ROWS && tensor == op->src[1] && op->src[0]->op == GGML_OP_NONE;
     }
 
+    // Gemma 4 supplies a single padding ID for the whole image batch (TAG_GEMMA4_IMG_PADDING).
+    // A one-token text batch has the same shape but must still use the normal chunk layout.
+    static bool is_inp_tok_broadcast(const ggml_tensor * tensor, const ggml_tensor * op) {
+        return op && tensor && is_inp_tok(tensor, op) && tensor->type == GGML_TYPE_I32 &&
+               op->ne[1] == 1 && ggml_nelements(tensor) == 1 && std::strcmp(op->name, "inp_per_layer_multimodal") == 0;
+    }
+
     static bool is_inp_pos(const ggml_tensor * tensor, const ggml_tensor * op) {
         return op->op == GGML_OP_ROPE && tensor == op->src[1];
     }
@@ -515,6 +522,13 @@ public:
         if (op->op == GGML_OP_MUL_MAT) {
             return op->src[1] == tensor && op->src[0] != nullptr && op->src[0]->op == GGML_OP_NONE;
         }
+        if (op->op == GGML_OP_VIEW) {
+            // Qwen3-VL views the main embedding and DeepStack features in each wide input row.
+            // Chunk the complete rows before slicing them, not the individual views.
+            return op->src[0] == tensor && std::strcmp(tensor->name, "inp_embd") == 0 &&
+                   ggml_is_matrix(tensor) && ggml_is_contiguous(tensor) &&
+                   op->ne[1] == tensor->ne[1] && op->nb[1] == tensor->nb[1];
+        }
         return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_NORM) && op->src[0] == tensor;
     }
 
@@ -531,6 +545,24 @@ public:
                                   is_inp_scale_rows(op->src[1], op);
         return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_NORM || op->op == GGML_OP_L2_NORM || scaled_input) &&
                op->src[0] == tensor && (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_CPY);
+    }
+
+    // Keep the dynamic Parameter shape and split-input cache key in sync. A host token lookup
+    // can feed other ops before normalization (e.g. Granite's SCALE), so identify it by its inputs.
+    static bool is_dynamic_embedding_input(const ggml_tensor * tensor, const ggml_tensor * op) {
+        if (!tensor || !op) {
+            return false;
+        }
+        if (is_inp_emb(tensor, op) || is_activation_input(tensor, op)) {
+            return true;
+        }
+        if (tensor->op != GGML_OP_GET_ROWS || tensor->type != GGML_TYPE_F32 || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+            return false;
+        }
+        const auto * table = tensor->src[0];
+        const auto * ids = tensor->src[1];
+        return table && table->buffer && table->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+               ids && (ids->flags & GGML_TENSOR_FLAG_INPUT) && ids->type == GGML_TYPE_I32 && is_inp_tok(ids, tensor);
     }
 
     // A 2-D float graph input feeding a matmul as src[1]. Speculative decoding hands the draft the
@@ -810,8 +842,8 @@ protected:
     // Infer and propagate the dynamic (token-count) dimension of every tensor of the graph into m_node_dynamic_dims.
     void compute_node_dynamic_dims();
 
-    // Dynamic dim of `src` when it is a graph input of `node` with a known dim, -1 to visit the sources of `src`.
-    virtual int graph_input_dynamic_dim(const ggml_tensor * src, const ggml_tensor * node) const;
+    // Dynamic dim of `src` when it is a graph input of `node` (-1 for a static one), nullopt to visit the sources of `src`.
+    virtual std::optional<int> graph_input_dynamic_dim(const ggml_tensor * src, const ggml_tensor * node) const;
 
     // Sets m_node_dynamic_dims[node] when the frontend publishes another output layout for the op, after its sources
     // are visited. Returns false to use the shared rule.

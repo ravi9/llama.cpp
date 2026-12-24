@@ -33,6 +33,9 @@
   - [Qwen MTP on the CPU and the GPU](#qwen-mtp-on-the-cpu-and-the-gpu)
   - [Muse-Glimmer-30B with a DFlash draft on the GPU](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu)
 - [Image input](#image-input)
+    - [Gemma 4 E2B on the NPU](#gemma-4-e2b-on-the-npu)
+    - [Qwen3-VL 4B on the NPU](#qwen3-vl-4b-on-the-npu)
+    - [Send a JPEG to the server](#send-a-jpeg-to-the-server)
 - [Embeddings and perplexity](#embeddings-and-perplexity)
   - [Embeddings](#embeddings)
   - [Reranking](#reranking)
@@ -1081,7 +1084,7 @@ build\ReleaseOV\bin\llama-cli.exe -m C:\models\Qwen_Qwen3.6-35B-A3B-Q4_0.gguf -c
 
 Notes:
 
-- The backend sets `NPUW_MOE_POOL_SIZE=0` and `NPUW_MOE_TOKEN_CHUNK_SIZE=64` for MoE models. Keep `NPUW_MOE_POOL_SIZE=0`: without it, the load can hang on a 32 GB system. `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK` sets the chunk size. See [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
+- The backend sets `NPUW_MOE_POOL_SIZE=0` for MoE models, and `NPUW_MOE_TOKEN_CHUNK_SIZE=0` (8 expert sizes, one chosen per call), or `64` with a cache directory. Keep `NPUW_MOE_POOL_SIZE=0`: without it, the load can hang on a 32 GB system. `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK=<N>` compiles one fixed size instead. See [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
 - `NPU_COMPILER_TYPE` can stay unset: the backend then selects the compiler for Qwen3.6, see [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties). `NPU_COMPILER_TYPE=PREFER_PLUGIN` gives the same result.
 - `llama-perplexity` with this model: see [Perplexity](#perplexity).
 - A longer context can fail at inference with `ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY` on Windows. Also set `GGML_OPENVINO_COMPILE_MEM_SPILL=1` and `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB=256`: the compute buffer then leaves Level Zero host memory. See the notes in [Memory optimization](OpenVINO-ENV-VARS.md#memory-optimization).
@@ -1176,11 +1179,11 @@ export GGML_OPENVINO_ROPE_SINCOS=device_f32     # long prompts
 
 ## Image input
 
-Use when: you send an image with the prompt to a vision model. Image input is experimental. It runs on CPU and GPU.
+Use when: you send an image or an audio file with the prompt. Image and audio input are experimental. The CLI examples use the CPU or GPU. For image input on the NPU, use the server examples for [Gemma 4 E2B](#gemma-4-e2b-on-the-npu) or [Qwen3-VL 4B](#qwen3-vl-4b-on-the-npu).
 
 - Internals: [Multimodal](README.md#multimodal). Limitations: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 - The projector (mmproj) file is in the same Hugging Face repository as the model. See [Models used](#models-used).
-- llama-server with four slots was validated with the unified and the split KV cache.
+- On the CPU and the GPU, llama-server with four slots was validated with the unified and the split KV cache. The NPU example uses one slot.
 
 Gemma 4 E2B image input on the GPU (or the CPU):
 
@@ -1190,6 +1193,16 @@ export GGML_OPENVINO_DEVICE=GPU
 ./build/ReleaseOV/bin/llama-mtmd-cli -m ~/models/google_gemma-4-E2B-it-Q4_K_M.gguf \
     --mmproj ~/models/mmproj-google_gemma-4-E2B-it-f16.gguf --jinja -c 4096 \
     --image tools/mtmd/test-1.jpeg -p "What is the headline of this newspaper?"
+```
+
+Gemma 4 E2B audio input on the GPU (or the CPU):
+
+```bash
+# Needs a 32 GB system.
+export GGML_OPENVINO_DEVICE=GPU
+./build/ReleaseOV/bin/llama-mtmd-cli -m ~/models/google_gemma-4-E2B-it-Q4_K_M.gguf \
+    --mmproj ~/models/mmproj-google_gemma-4-E2B-it-f16.gguf --jinja -c 4096 \
+    --audio tools/mtmd/test-2.mp3 -p "Transcribe the audio."
 ```
 
 Qwen3-VL-4B image input on GPU:
@@ -1202,7 +1215,73 @@ export GGML_OPENVINO_DEVICE=GPU
     --image tools/mtmd/test-1.jpeg -p "Describe this image in one sentence."
 ```
 
-Verify: `tools/mtmd/test-1.jpeg` is a newspaper page with the headline "MEN WALK ON MOON". The answer names the headline or the moon landing.
+Verify: `tools/mtmd/test-1.jpeg` is a newspaper page with the headline "MEN WALK ON MOON". The answer names the headline or the moon landing. `tools/mtmd/test-2.mp3` starts with "The New York Times from July 21st, 1969".
+
+### Gemma 4 E2B on the NPU
+
+Tested on Windows with OpenVINO 2026.5.1 and Intel AI Boost NPU 5010. Put the Unsloth Gemma 4 E2B `Q4_0` model and its matching `mmproj-F16.gguf` in `C:\models\gemma4`. Do not use the identically named Qwen projector.
+
+In a fresh PowerShell session with OpenVINO set up, leave both `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` and `GGML_OPENVINO_CACHE_DIR` unset. Keep projector offload enabled.
+
+```powershell
+$env:GGML_OPENVINO_DEVICE = 'NPU'
+$env:GGML_OPENVINO_PREFILL_CHUNK_SIZE = '512'
+$env:GGML_OPENVINO_NPU_HOST_GATHER = '1'
+$env:GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT = 'q8_0_c'
+$env:GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB = '128'
+$env:GGML_OPENVINO_REDUCE_COMPILE_MEM = '1'
+$env:GGML_OPENVINO_KV_ONLY_PREFILL = '1'
+.\build\ReleaseOV\bin\llama-server.exe -m C:\models\gemma4\gemma-4-E2B-it-Q4_0.gguf `
+    --mmproj C:\models\gemma4\mmproj-F16.gguf -c 4096 -np 1 -b 3072 -ub 1024 -fa 1 `
+    --ctx-checkpoints 0 --cache-ram 0 --reasoning off --port 8080 -lv 4
+```
+
+[Send a JPEG to the server](#send-a-jpeg-to-the-server).
+
+### Qwen3-VL 4B on the NPU
+
+Put the [Unsloth Qwen3-VL 4B Instruct model and its F16 projector][hf-qwen3vl] in `C:\models\qwen3vl`. The Gemma projector has the same file name but is not compatible. Use a fresh PowerShell session with OpenVINO set up. Leave `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` and `GGML_OPENVINO_CACHE_DIR` unset.
+
+```powershell
+$env:GGML_OPENVINO_DEVICE = 'NPU'
+$env:GGML_OPENVINO_PREFILL_CHUNK_SIZE = '512'
+$env:GGML_OPENVINO_NPU_HOST_GATHER = '1'
+$env:GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT = 'q8_0_c'
+$env:GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB = '128'
+$env:GGML_OPENVINO_REDUCE_COMPILE_MEM = '1'
+$env:GGML_OPENVINO_KV_ONLY_PREFILL = '1'
+$env:GGML_OPENVINO_KV_SLICE = '256'
+$env:GGML_OPENVINO_NPU_DECODE_UNFOLD = '1'
+$env:GGML_OPENVINO_NPU_ENCODER_CONFIG = 'NPU_DISABLE_IDLE_MEMORY_PRUNING=YES'
+.\build\ReleaseOV\bin\llama-server.exe -m C:\models\qwen3vl\Qwen3-VL-4B-Instruct-Q4_K_M.gguf `
+    --mmproj C:\models\qwen3vl\mmproj-F16.gguf -c 4096 -np 1 -b 3072 -ub 1024 -fa 1 `
+    --ctx-checkpoints 0 --cache-ram 0 --no-cache-prompt --reasoning off --port 8080 -lv 4
+```
+
+`GGML_OPENVINO_KV_SLICE=256` sets the smallest KV window, not a limit on image tokens. The server builds decode graphs for larger windows in memory even without a disk cache. Keep projector offload enabled to run the vision encoder on the NPU. With `--no-cache-prompt`, sending the same request again tests a new image encode instead of reusing a prompt prefix.
+
+On Windows with OpenVINO 2026.5.1, NPU 5010 and driver 32.0.201.14231, the second image request failed inside the Level Zero driver with the default idle memory policy. Repeated requests succeeded with `NPU_DISABLE_IDLE_MEMORY_PRUNING=YES`. The encoder sets this property at compile time, but it affects the whole NPU context and can retain more memory while idle. Use it only on a driver that lists the property in `hello_query_device`.
+
+### Send a JPEG to the server
+
+For either NPU example, check for `OpenVINO: using device NPU` and `mtmd_backends: using OPENVINO backend`. Once the server is listening, send a JPEG from another PowerShell session:
+
+```powershell
+$jpeg = [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\models\dog.jpg'))
+$content = @(
+    @{ type = 'image_url'; image_url = @{ url = "data:image/jpeg;base64,$jpeg" } }
+    @{ type = 'text'; text = 'What is in this picture?' }
+)
+$body = @{
+    messages = @(@{ role = 'user'; content = $content })
+    temperature = 0; max_tokens = 384; cache_prompt = $false
+} | ConvertTo-Json -Depth 8 -Compress
+$reply = Invoke-RestMethod -Uri 'http://localhost:8080/v1/chat/completions' -Method Post `
+    -ContentType 'application/json' -Body $body -TimeoutSec 900
+$reply.choices[0].message.content
+```
+
+The first image compiles the encoder and the image-embedding graphs. The server can reuse the compiled encoder in memory for the same patch grid. A new grid can trigger another compilation, even with the same prompt.
 
 ## Embeddings and perplexity
 

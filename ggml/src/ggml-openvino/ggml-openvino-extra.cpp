@@ -139,6 +139,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_NPUW_UNFOLD_IREQS", env_type::STR},
     {"GGML_OPENVINO_COMPILATION_NUM_THREADS", env_type::STR},
     {"GGML_OPENVINO_NPU_CONFIG", env_type::STR},
+    {"GGML_OPENVINO_NPU_ENCODER_CONFIG", env_type::STR},
     {"GGML_OPENVINO_GPU_CONFIG", env_type::STR},
     {"GGML_OPENVINO_CPU_CONFIG", env_type::STR},
     // NPUW dump options require an OpenVINO developer build (NPU_PLUGIN_DEVELOPER_BUILD).
@@ -711,7 +712,13 @@ int ggml_openvino_gdn_decompose_chunk() {
 
 int ggml_openvino_npu_moe_token_chunk() {
     const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK");
-    return chunk > 0 ? chunk : 64;
+    if (chunk > 0) {
+        return chunk;
+    }
+    // 0: NPUW compiles 8 sizes and picks one per expert call. With the DRIVER compiler, inference fails when these models come from a cache ("Cannot find tensor for port"), so a cache gets one fixed size.
+    const bool has_cache = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR") != nullptr ||
+                           ggml_openvino_getenv_str("GGML_OPENVINO_CACHE_DIR") != nullptr;
+    return has_cache ? 64 : 0;
 }
 
 float ggml_openvino_gdn_q_scale() {

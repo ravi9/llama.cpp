@@ -634,8 +634,9 @@ void GgmlOvLegacyDecoder::add_extra_inputs() {
             if (is_host_gather_rows(info.node)) {
                 const std::string name = std::string(host_rows_prefix) + info.node_name;
                 m_host_gather_rows[name] = info.node;
+                const size_t rows = is_inp_tok_broadcast(info.node->src[1], info.node) ? 1 : get_static_n_tokens();
                 m_model_extra_inputs[name] = {ov::element::f32,
-                                              ov::Shape{1, 1, (size_t) get_static_n_tokens(), (size_t) info.node->ne[0]},
+                                              ov::Shape{1, 1, rows, (size_t) info.node->ne[0]},
                                               0,
                                               true,
                                               {},
@@ -705,7 +706,7 @@ void GgmlOvLegacyDecoder::add_extra_inputs() {
                             /*force_parameter=*/true);
         }
     }
-    if (m_is_static && m_is_prefill && ggml_openvino_npu_hfa_prefill_enabled()) {
+    if (m_is_static && m_is_prefill && !m_model_params.is_cacheless_attn && ggml_openvino_npu_hfa_prefill_enabled()) {
         if (m_compute_params.n_seq_active != 1) {
             throw std::runtime_error("GGML_OPENVINO_NPU_HFA_PREFILL currently requires one active sequence");
         }

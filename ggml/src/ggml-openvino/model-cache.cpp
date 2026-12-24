@@ -451,7 +451,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 27 restores group-64 INT4 for aligned Q8_0 experts under q4_asym64_all.
     // Version 28 leaves MoE experts without a zero point unfused on GPU.
     // Version 29 reshapes the flash attention output again when a reshape returns it to its shape (Qwen3.5 attention gate).
-    h = fnv1a_u64(h, 29);
+    // Version 30 slices the SSM_SCAN state rows at runtime (several sequence counts with one graph).
+    h = fnv1a_u64(h, 30);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
@@ -482,6 +483,10 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a(h, node->name, strlen(node->name));
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
+        // Older static image batches used chunk-sized IDs or host rows. Keep text-only blobs compatible.
+        if (GgmlOvDecoder::is_inp_tok_broadcast(node->src[1], node) && ggml_openvino_is_static()) {
+            h = fnv1a(h, "broadcast_token", sizeof("broadcast_token"));
+        }
         has_gdn = has_gdn || node->op == GGML_OP_GATED_DELTA_NET;
         has_moe = has_moe || node->op == GGML_OP_MUL_MAT_ID;
     }
