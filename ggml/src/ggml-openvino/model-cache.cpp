@@ -349,6 +349,18 @@ std::string ggml_openvino_model_cache_dir() {
     if (!dir || strlen(dir) == 0) {
         return std::string();
     }
+    // OpenVINO 2026.5 crashes when it imports a compiled model with custom GPU kernels. The env vars, not the compile
+    // config: this runs before the compile config is built.
+    const char * gpu_config = ggml_openvino_getenv_str("GGML_OPENVINO_GPU_CONFIG", "");
+    if (ggml_openvino_is_gpu() &&
+        (ggml_openvino_getenv_str("GGML_OPENVINO_CUSTOM_KERNELS") || strstr(gpu_config, "CONFIG_FILE") != nullptr)) {
+        static bool warned = false;
+        if (!warned) {
+            GGML_LOG_WARN("ggml-openvino: GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR is ignored with custom GPU kernels\n");
+            warned = true;
+        }
+        return std::string();
+    }
     std::string path(dir);
     if (ggml_openvino_model_cache_only()) {
         return path;
@@ -459,6 +471,9 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         const char * value = ggml_openvino_getenv_str(name, "");
         h = fnv1a(h, value, strlen(value) + 1);
     }
+    // the compiled model holds the custom kernels: hash the files, not only their path
+    const std::string & custom_kernels = ggml_openvino_custom_kernels_text();
+    h = fnv1a(h, custom_kernels.data(), custom_kernels.size());
     h = fnv1a_u64(h, ggml_openvino_gdn_decompose_enabled() ? ggml_openvino_gdn_decompose_chunk() : 0);
     h = fnv1a_u64(h, ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2 ? 1 : 0);
     if (const char * debug_nodes = ggml_openvino_getenv_str("GGML_OPENVINO_DEBUG_NODE")) {

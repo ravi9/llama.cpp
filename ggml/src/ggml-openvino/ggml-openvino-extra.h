@@ -236,6 +236,10 @@ bool ggml_openvino_is_gpu();
 // file has a kernel for the OpenVINO op type `type`, e.g. "CustomQKVAttention".
 bool ggml_openvino_has_custom_kernel(const char * type);
 
+// The custom kernel XML file without its comments, then the kernel sources it names (empty without the file), for the
+// model cache key
+const std::string & ggml_openvino_custom_kernels_text();
+
 // True if every selected GPU has XMX units (GPU_HW_MATMUL capability) and is Xe2 or newer, for kernels with DPAS
 // instructions at subgroup size 16
 bool ggml_openvino_gpu_has_xmx();

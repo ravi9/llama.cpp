@@ -797,6 +797,27 @@ static const std::string & ggml_openvino_custom_kernel_xml() {
     return xml;
 }
 
+const std::string & ggml_openvino_custom_kernels_text() {
+    static const std::string text = [] {
+        std::string t = ggml_openvino_custom_kernel_xml();
+        if (t.empty()) {
+            return t;
+        }
+        // the plugin reads the sources from the directory of the XML file
+        const std::string path = ggml_openvino_get_compile_config().at("CONFIG_FILE").as<std::string>();
+        const std::string dir = path.substr(0, path.find_last_of("/\\") + 1);
+        const std::string tag = "<Source filename=\"";
+        const size_t xml_size = t.size();
+        for (size_t pos = t.find(tag); pos < xml_size; pos = t.find(tag, pos + 1)) {
+            const size_t begin = pos + tag.size();
+            std::ifstream file(dir + t.substr(begin, t.find('"', begin) - begin), std::ios::binary);
+            t.append(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>{});
+        }
+        return t;
+    }();
+    return text;
+}
+
 bool ggml_openvino_has_custom_kernel(const char * type) {
     if (!ggml_openvino_is_gpu()) {
         return false;

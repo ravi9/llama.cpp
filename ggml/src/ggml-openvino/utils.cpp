@@ -360,6 +360,10 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
     append(decoder.is_token_dim_ambiguous());
     append(params.mixed_rope_params);
     append(params.is_cacheless_attn);
+    // CustomQKVAttention takes the cache rows it reads and the mask width from the context size
+    if (ggml_openvino_has_custom_kernel("CustomQKVAttention")) {
+        append(decoder.get_ctx_size());
+    }
     for (int layer : params.swa_layers) {
         append(layer);
     }
