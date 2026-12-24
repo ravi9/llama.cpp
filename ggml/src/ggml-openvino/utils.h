@@ -293,6 +293,8 @@ struct ov_runtime_context {
     // -sm tensor gives each device 2 * n_layer + 1 graphs per token. 256 holds them for up to 127 layers.
     static constexpr size_t max_cached_graphs = 256;
     size_t stateful_kv_size;
+    // cache hits since the last compile, see GGML_OPENVINO_RELEASE_WEIGHTS in ov_graph_compute_dynamic()
+    size_t hits_since_compile = 0;
     std::map<std::string, std::string> kv_state_input_name_map;
     // compute-only copies of graphs that carry unselected ggml_build_forward_select() branches
     struct compute_graph {
