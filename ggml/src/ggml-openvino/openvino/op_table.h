@@ -48,12 +48,16 @@ GGML_OP_CONVERTER(translate_cpy);
 GGML_OP_CONVERTER(translate_argmax);
 GGML_OP_CONVERTER(translate_argsort);
 GGML_OP_CONVERTER(translate_top_k);
+GGML_OP_CONVERTER(translate_qsa_top_k_mask);
 GGML_OP_CONVERTER(translate_flash_attn_ext);
 GGML_OP_CONVERTER(translate_clamp);
 GGML_OP_CONVERTER(translate_pad);
 GGML_OP_CONVERTER(translate_ssm_conv);
 GGML_OP_CONVERTER(translate_ssm_scan);
 GGML_OP_CONVERTER(translate_gated_delta_net);
+GGML_OP_CONVERTER(translate_lightning_indexer);
+GGML_OP_CONVERTER(translate_dsv4_hc_pre);
+GGML_OP_CONVERTER(translate_dsv4_hc_post);
 // The device runs GatedDeltaNet with a gate per key dimension; otherwise the translator falls back to its reference loop
 bool gdn_per_key_gate_supported();
 

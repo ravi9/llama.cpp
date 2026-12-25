@@ -416,15 +416,7 @@ static std::string get_tensor_ov_name(const ggml_cgraph * cgraph, const ggml_ten
 }
 
 std::string GgmlOvDecoder::get_position_input_ov_name(const ggml_tensor * tensor) const {
-    // Keep independent spatial position tensors on independent ports.
-    for (int i = 0; i < m_cgraph->n_nodes; ++i) {
-        const auto * node = m_cgraph->nodes[i];
-        if (node->op == GGML_OP_ROPE) {
-            if (node->src[1] != tensor) { return get_tensor_name(m_cgraph, tensor); }
-            break;
-        }
-    }
-    return "inp_pos";
+    return find_inp_pos_tensor(m_cgraph) == tensor ? "inp_pos" : get_tensor_name(m_cgraph, tensor);
 }
 
 static std::string get_tensor_graph_input_ov_name(const GgmlOvDecoder * decoder,
@@ -617,6 +609,15 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         auto name = std::string(node->name);
         auto * src = node->src[0];
+        if (!m_is_static && src->op == GGML_OP_TOP_K_MASK) {
+            return 12;
+        }
+        // Splitting flat output rows into planes moves the row axis even when there are no output rows.
+        if (!m_is_static && src->op == GGML_OP_GET_ROWS && is_output_idx(src->src[1], src) &&
+            src->ne[2] == 1 && src->ne[3] == 1 && node->ne[3] == 1 && node->ne[2] == 0 &&
+            node->ne[2] == src->ne[1] && node->ne[0] * node->ne[1] == src->ne[0]) {
+            return 9;
+        }
         if (src->op == GGML_OP_MUL && node->ne[0] == src->ne[0] * src->ne[1] && node->ne[3] == 1) {
             for (int j = 0; j < 2; ++j) {
                 const auto * norm = src->src[j];
@@ -838,6 +839,9 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         break;
     }
     case GGML_OP_GET_ROWS: {
+        if (!m_is_static && !m_is_stateful && ggml_openvino_is_gpu() && is_indexer_cache_gather(node)) {
+            return 6;
+        }
         // GET_ROWS gathering recurrent state cache rows via the inp->s_copy index list:
         // src[0] is a reshape of cache_r/cache_s, src[1] is a view of the s_copy leaf, or the leaf itself
         // when one gather covers all states (see build_rs).
@@ -3447,7 +3451,44 @@ bool GgmlOvDecoder::has_fixed_split_input(int64_t n_tokens) const {
            });
 }
 
+std::unordered_map<const ggml_tensor *, int> GgmlOvDecoder::get_qsa_dynamic_input_dims(const ggml_cgraph * cgraph) {
+    std::unordered_map<const ggml_tensor *, int> dims;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_TOP_K_MASK || node->src[0]->op != GGML_OP_FILL ||
+            node->src[2]->op != GGML_OP_LIGHTNING_INDEXER) {
+            continue;
+        }
+        const auto * keep = node->src[0]->src[0];
+        const auto * pools = node->src[3];
+        const auto * score = node->src[2];
+        const auto * mask = score->src[3];
+        const auto * keys = score->src[1];
+        if (keep->op == GGML_OP_NONE) {
+            dims.emplace(keep, 0);
+        }
+        if (pools->op == GGML_OP_NONE) {
+            dims.emplace(pools, 1);
+        }
+        if (mask->op == GGML_OP_NONE) {
+            dims.emplace(mask, 0);
+        }
+        if (keys->op == GGML_OP_RESHAPE && keys->src[0]->op == GGML_OP_GET_ROWS) {
+            const auto * pool_cells = keys->src[0]->src[1];
+            if (pool_cells->op == GGML_OP_NONE) {
+                dims.emplace(pool_cells, 0);
+            }
+        }
+    }
+    return dims;
+}
+
 void GgmlOvDecoder::compute_node_dynamic_dims() {
+    if (!m_is_static) {
+        const auto qsa_dims = get_qsa_dynamic_input_dims(m_cgraph);
+        m_node_dynamic_dims.insert(qsa_dims.begin(), qsa_dims.end());
+    }
+
     auto visit_node = [&](auto && self, ggml_tensor * node) -> void {
         if (!node) {
             return;
@@ -3789,6 +3830,16 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
         }
         case GGML_OP_SSM_CONV:
             m_node_dynamic_dims[node] = (m_node_dynamic_dims[node->src[0]] != -1) ? 1 : -1;
+            break;
+        case GGML_OP_TOP_K_MASK:
+            m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]] == 1 ? 1 : -1;
+            break;
+        case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_DSV4_HC_PRE:
+            m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] == 2 ? 1 : -1;
+            break;
+        case GGML_OP_DSV4_HC_POST:
+            m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] == 1 ? 2 : -1;
             break;
         case GGML_OP_GATED_DELTA_NET:
             m_node_dynamic_dims[node] = 1;

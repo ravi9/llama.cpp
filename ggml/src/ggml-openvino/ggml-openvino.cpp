@@ -2835,6 +2835,44 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
     }
 
     switch (op->op) {
+    case GGML_OP_DSV4_HC_PRE:
+    case GGML_OP_DSV4_HC_POST:
+        if (!ggml_openvino_is_gpu() || ggml_openvino_is_static() || is_stateful_enabled() ||
+            op->type != GGML_TYPE_F32 ||
+            (op->op == GGML_OP_DSV4_HC_PRE && op->op_params[1] == 0) ||
+            (op->op == GGML_OP_DSV4_HC_POST && op->src[3] != nullptr)) {
+            return {false, "DSV4_HC requires gated pre or identity post with F32 tensors on dynamic stateless GPU"};
+        }
+        break;
+    case GGML_OP_LIGHTNING_INDEXER: {
+        const auto * q = op->src[0];
+        const auto * k = op->src[1];
+        const auto * mask = op->src[3];
+        if (ggml_openvino_is_static() || is_stateful_enabled() ||
+            (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) ||
+            (mask->ne[3] != 1 && mask->ne[3] != q->ne[3])) {
+            return {false, "LIGHTNING_INDEXER requires floating-point keys and broadcastable mask streams on dynamic stateless CPU or GPU"};
+        }
+        break;
+    }
+    case GGML_OP_TOP_K_MASK: {
+        const auto * keep = op->src[0];
+        const auto * picks = op->src[1];
+        const auto * score = op->src[2];
+        const auto * pools = op->src[3];
+        const auto * tail = op->src[4];
+        if (ggml_openvino_is_static() || is_stateful_enabled() ||
+            strncmp(op->name, "indexer_sel-", 12) != 0 ||
+            !keep || keep->op != GGML_OP_FILL || keep->type != GGML_TYPE_F16 ||
+            ggml_get_op_params_f32(keep, 0) != 0.0f || ggml_nrows(keep) != 1 ||
+            !picks || picks->op != GGML_OP_TOP_K || picks->src[0] != score || ggml_n_dims(picks) > 2 ||
+            !score || score->op != GGML_OP_LIGHTNING_INDEXER || !pools || !tail ||
+            pools->ne[1] != score->ne[0] || picks->ne[0] > pools->ne[1] ||
+            keep->ne[0] >= INT32_MAX || picks->ne[0] * pools->ne[0] + tail->ne[0] > INT32_MAX - keep->ne[0]) {
+            return {false, "TOP_K_MASK requires a zero keep mask and QSA pool selection on dynamic stateless CPU or GPU"};
+        }
+        break;
+    }
     case GGML_OP_TOP_K: {
         if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32 || ggml_openvino_is_npu()) {
             return {false, "TOP_K requires F32 input and I32 output on CPU or GPU"};
@@ -2885,7 +2923,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (GgmlOvDecoder::is_conv_state_snapshot_writeback(op) && ggml_openvino_is_static()) {
             return {false, "convolution snapshots require dynamic execution"};
         }
-        if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0]) && !is_static_weight_plane(op->src[0])) {
+        if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0]) && !is_static_weight_plane(op->src[0]) &&
+            !(!ggml_openvino_is_static() && !is_stateful_enabled() &&
+              GgmlOvDecoder::is_indexer_cache_gather(op))) {
             return {false, "GET_ROWS from a view at an offset into a plain tensor is not supported"};
         }
         static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();

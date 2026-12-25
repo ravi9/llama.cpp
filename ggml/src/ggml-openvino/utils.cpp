@@ -4275,19 +4275,22 @@ void print_output_tensor_info(const std::string & name, const ov::Tensor & tenso
 }
 
 const ggml_tensor * find_inp_pos_tensor(ggml_cgraph * cgraph) {
+    const ggml_tensor * first_pos = nullptr;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        auto * op = cgraph->nodes[i];
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            auto * src = op->src[j];
-            if (src == nullptr) {
-                break;
-            }
-            if (GgmlOvDecoder::is_inp_pos(src, op)) {
-                return src;
-            }
+        const auto * op = cgraph->nodes[i];
+        if (op->op != GGML_OP_ROPE || op->src[1] == nullptr) {
+            continue;
+        }
+        const auto * pos = op->src[1];
+        // The indexer's pooled keys can be rotated before the first token RoPE.
+        if (std::strcmp(pos->name, "inp_pos") == 0) {
+            return pos;
+        }
+        if (!first_pos) {
+            first_pos = pos;
         }
     }
-    return nullptr;
+    return first_pos;
 }
 
 const ggml_tensor * get_inp_pos_tensor(ggml_cgraph * cgraph) {

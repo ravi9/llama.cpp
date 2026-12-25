@@ -453,7 +453,13 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 29 reshapes the flash attention output again when a reshape returns it to its shape (Qwen3.5 attention gate).
     // Version 30 slices the SSM_SCAN state rows at runtime (several sequence counts with one graph).
     // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
-    h = fnv1a_u64(h, 31);
+    // Version 37 uses separate position inputs for token and pooled-key RoPE.
+    // Version 38 canonicalizes the gated residual read pattern on GPU.
+    // Version 39 passes QSA row selections directly to sparse attention.
+    // Version 40 uses a common activation layout for routed and shared experts on GPU.
+    // Version 41 preserves zero output rows through reshape, repeat, and plane views.
+    // Version 42 reads the QSA cache width and pool table lengths at runtime.
+    h = fnv1a_u64(h, 42);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

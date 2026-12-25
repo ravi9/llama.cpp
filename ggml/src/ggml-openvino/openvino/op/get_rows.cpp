@@ -58,7 +58,20 @@ OutputVector translate_get_rows(const NodeContext & context) {
     Output<Node> res;
     Output<Node> data;
     int64_t row_offset = 0;
-    if (context.get_view_input_size(0) > 0 && context.get_input(0).get_partial_shape().rank() == 2) {
+    const auto op_case = context.get_op_case();
+    if (op_case == 6) {
+        const auto shape = context.get_view_input_ggml_shape(0, 0);
+        const auto stride = context.get_view_input_stride(0, 0);
+        const int64_t begin = context.get_view_input_offset(0, 0) / stride[3];
+        auto base = context.get_input(context.get_view_input_src_name(0, 0));
+        auto sliced = std::make_shared<ov::op::v8::Slice>(base,
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {begin}),
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {begin + int64_t(shape[3])}),
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}));
+        data = std::make_shared<ov::op::v1::Reshape>(sliced,
+            ov::op::v0::Constant::create<int64_t>(ov::element::i64, {2}, {-1, int64_t(shape[3])}), false);
+    } else if (context.get_view_input_size(0) > 0 && context.get_input(0).get_partial_shape().rank() == 2) {
         // A row range view over a 2D weight Constant folds into the gather indices,
         // which keeps the dequantization subgraph intact for the plugins.
         const auto view_shape = context.get_view_input_ggml_shape(0, 0);
@@ -77,7 +90,6 @@ OutputVector translate_get_rows(const NodeContext & context) {
         data = get_kq_mask_input(context, 0);
     }
 
-    auto op_case = context.get_op_case();
     ov::Output<ov::Node> indices;
     if ((op_case == 1 || op_case == 2) && context.has_input("s_copy_active_slot_len")) {
         // Recurrent state reorder (inp->s_copy): slice the active (op_case 1) or extra (op_case 2)
