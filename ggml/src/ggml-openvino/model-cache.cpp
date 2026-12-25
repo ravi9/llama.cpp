@@ -457,7 +457,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 38 canonicalizes the gated residual read pattern on GPU.
     // Version 39 passes QSA row selections directly to sparse attention.
     // Version 40 uses a common activation layout for routed and shared experts on GPU.
-    h = fnv1a_u64(h, 40);
+    // Version 41 preserves zero output rows through reshape, repeat, and plane views.
+    h = fnv1a_u64(h, 41);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

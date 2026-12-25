@@ -29,6 +29,9 @@ OutputVector translate_repeat(const NodeContext & context) {
     for (size_t axis = 0; axis < 4; ++axis) {
         const int64_t input_dim = input_shape[axis];
         const int64_t output_dim = output_shape[axis];
+        if (input_dim == output_dim) {
+            continue;
+        }
 
         FRONT_END_OP_CONVERSION_CHECK(input_dim > 0 && output_dim >= 0 && output_dim % input_dim == 0,
                                       "REPEAT input shape ", input_shape, " cannot tile to match ", output_shape);

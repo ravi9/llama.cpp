@@ -609,6 +609,12 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         auto name = std::string(node->name);
         auto * src = node->src[0];
+        // Splitting flat output rows into planes moves the row axis even when there are no output rows.
+        if (!m_is_static && src->op == GGML_OP_GET_ROWS && is_output_idx(src->src[1], src) &&
+            src->ne[2] == 1 && src->ne[3] == 1 && node->ne[3] == 1 && node->ne[2] == 0 &&
+            node->ne[2] == src->ne[1] && node->ne[0] * node->ne[1] == src->ne[0]) {
+            return 9;
+        }
         if (src->op == GGML_OP_MUL && node->ne[0] == src->ne[0] * src->ne[1] && node->ne[3] == 1) {
             for (int j = 0; j < 2; ++j) {
                 const auto * norm = src->src[j];
