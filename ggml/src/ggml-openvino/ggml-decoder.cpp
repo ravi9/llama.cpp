@@ -1801,8 +1801,13 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
         for (int i = 0; i < cgraph->n_nodes; i++) {
             const auto * node = cgraph->nodes[i];
             if (node->op == GGML_OP_GET_ROWS && is_output_idx(node->src[1], node)) {
-                compute_params.output_len = node->src[1]->ne[0];
-                break;
+                if (model_params.cacheless_index_shapes.empty()) {
+                    compute_params.output_len = node->src[1]->ne[0];
+                }
+                if (!is_static || !model_params.is_cacheless_attn) {
+                    break;
+                }
+                model_params.cacheless_index_shapes.push_back(get_shape(node->src[1]));
             }
         }
     }
@@ -1875,8 +1880,11 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
         }
 
     } else if (is_output_idx(input, op)) {
-        // output index
-        input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
+        if (m_is_static && m_model_params.is_cacheless_attn) {
+            input_shape = ov::PartialShape{get_shape(input)};
+        } else {
+            input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
+        }
 
     } else if (!m_is_static && is_dynamic_embedding_input(input, op)) {
         input_shape = ov::PartialShape{get_shape(input)};

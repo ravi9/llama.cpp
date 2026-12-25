@@ -36,6 +36,7 @@ struct ModelParams {
     bool has_rs_rollback = false;
     bool mixed_rope_params = false;
     bool is_cacheless_attn = false;
+    std::vector<ov::Shape> cacheless_index_shapes;
     bool is_dynamic_vision = false;
     // the graph writes a transposed V cache (`-fa off`: one value element per row, tokens along the row)
     bool v_trans = false;
@@ -75,7 +76,8 @@ struct ModelParams {
 
     bool can_reuse_statically(const ModelParams & other) const {
         return same_rope_params(other) && ctx == other.ctx && n_rs_slots == other.n_rs_slots &&
-               has_rs_rollback == other.has_rs_rollback && swa_layers == other.swa_layers;
+               has_rs_rollback == other.has_rs_rollback && swa_layers == other.swa_layers &&
+               cacheless_index_shapes == other.cacheless_index_shapes;
     }
 
     bool kv_buffer_changed(const ModelParams & other) const { return kv_buffer_ctx_id != other.kv_buffer_ctx_id; }
