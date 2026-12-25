@@ -510,6 +510,7 @@ public:
     static std::pair<ModelParams, ComputeParams> compute_llm_params(ggml_cgraph * cgraph,
                                                                   bool is_static,
                                                                   bool dynamic_vision = false);
+    static std::unordered_map<const ggml_tensor *, int> get_qsa_dynamic_input_dims(const ggml_cgraph * cgraph);
 
     const ModelParams & get_model_params() const { return m_model_params; }
 
@@ -944,7 +945,7 @@ private:
     bool m_kv_only_outputs = false;
     std::map<std::string, const ggml_tensor *> m_host_gather_rows;
     std::vector<NodeInfo> m_node_info_list;
-    std::map<ggml_tensor *, int> m_node_dynamic_dims;
+    std::map<const ggml_tensor *, int> m_node_dynamic_dims;
     std::set<const ggml_tensor *> m_kvcache_4d;
     // whisper's flat KV buffers that this graph reads and writes by rows, see find_flat_kv_rows()
     std::set<const ggml_tensor *> m_flat_kv_bufs;
