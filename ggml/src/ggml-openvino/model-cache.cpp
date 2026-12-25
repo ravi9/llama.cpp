@@ -455,7 +455,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
     // Version 37 uses separate position inputs for token and pooled-key RoPE.
     // Version 38 canonicalizes the gated residual read pattern on GPU.
-    h = fnv1a_u64(h, 38);
+    // Version 39 passes QSA row selections directly to sparse attention.
+    h = fnv1a_u64(h, 39);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

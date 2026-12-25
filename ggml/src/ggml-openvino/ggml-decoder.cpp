@@ -3785,6 +3785,9 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
         case GGML_OP_SSM_CONV:
             m_node_dynamic_dims[node] = (m_node_dynamic_dims[node->src[0]] != -1) ? 1 : -1;
             break;
+        case GGML_OP_TOP_K_MASK:
+            m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]] == 1 ? 1 : -1;
+            break;
         case GGML_OP_LIGHTNING_INDEXER:
         case GGML_OP_DSV4_HC_PRE:
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]] == 2 ? 1 : -1;

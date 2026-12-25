@@ -2855,6 +2855,24 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         break;
     }
+    case GGML_OP_TOP_K_MASK: {
+        const auto * keep = op->src[0];
+        const auto * picks = op->src[1];
+        const auto * score = op->src[2];
+        const auto * pools = op->src[3];
+        const auto * tail = op->src[4];
+        if (!ggml_openvino_is_gpu() || ggml_openvino_is_static() || is_stateful_enabled() ||
+            strncmp(op->name, "indexer_sel-", 12) != 0 ||
+            !keep || keep->op != GGML_OP_FILL || keep->type != GGML_TYPE_F16 ||
+            ggml_get_op_params_f32(keep, 0) != 0.0f || ggml_nrows(keep) != 1 ||
+            !picks || picks->op != GGML_OP_TOP_K || picks->src[0] != score || ggml_n_dims(picks) > 2 ||
+            !score || score->op != GGML_OP_LIGHTNING_INDEXER || !pools || !tail ||
+            pools->ne[1] != score->ne[0] || picks->ne[0] > pools->ne[1] ||
+            keep->ne[0] >= INT32_MAX || picks->ne[0] * pools->ne[0] + tail->ne[0] > INT32_MAX - keep->ne[0]) {
+            return {false, "TOP_K_MASK requires a zero keep mask and QSA pool selection on dynamic stateless GPU"};
+        }
+        break;
+    }
     case GGML_OP_TOP_K: {
         if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32 || ggml_openvino_is_npu()) {
             return {false, "TOP_K requires F32 input and I32 output on CPU or GPU"};
