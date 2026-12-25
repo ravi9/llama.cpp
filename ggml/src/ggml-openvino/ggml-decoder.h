@@ -498,6 +498,7 @@ public:
     static std::pair<ModelParams, ComputeParams> compute_llm_params(ggml_cgraph * cgraph,
                                                                   bool is_static,
                                                                   bool dynamic_vision = false);
+    static std::unordered_map<const ggml_tensor *, int> get_qsa_dynamic_input_dims(const ggml_cgraph * cgraph);
 
     const ModelParams & get_model_params() const { return m_model_params; }
 
@@ -915,7 +916,7 @@ private:
     bool m_kv_only_outputs = false;
     std::map<std::string, const ggml_tensor *> m_host_gather_rows;
     std::vector<NodeInfo> m_node_info_list;
-    std::map<ggml_tensor *, int> m_node_dynamic_dims;
+    std::map<const ggml_tensor *, int> m_node_dynamic_dims;
     std::set<const ggml_tensor *> m_kvcache_4d;
     // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not
     // used, and are translated as pass-throughs: building them can fail, e.g. a VIEW of the last layer whose row

@@ -609,6 +609,9 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         auto name = std::string(node->name);
         auto * src = node->src[0];
+        if (!m_is_static && src->op == GGML_OP_TOP_K_MASK) {
+            return 12;
+        }
         // Splitting flat output rows into planes moves the row axis even when there are no output rows.
         if (!m_is_static && src->op == GGML_OP_GET_ROWS && is_output_idx(src->src[1], src) &&
             src->ne[2] == 1 && src->ne[3] == 1 && node->ne[3] == 1 && node->ne[2] == 0 &&
@@ -3448,7 +3451,44 @@ bool GgmlOvDecoder::has_fixed_split_input(int64_t n_tokens) const {
            });
 }
 
+std::unordered_map<const ggml_tensor *, int> GgmlOvDecoder::get_qsa_dynamic_input_dims(const ggml_cgraph * cgraph) {
+    std::unordered_map<const ggml_tensor *, int> dims;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_TOP_K_MASK || node->src[0]->op != GGML_OP_FILL ||
+            node->src[2]->op != GGML_OP_LIGHTNING_INDEXER) {
+            continue;
+        }
+        const auto * keep = node->src[0]->src[0];
+        const auto * pools = node->src[3];
+        const auto * score = node->src[2];
+        const auto * mask = score->src[3];
+        const auto * keys = score->src[1];
+        if (keep->op == GGML_OP_NONE) {
+            dims.emplace(keep, 0);
+        }
+        if (pools->op == GGML_OP_NONE) {
+            dims.emplace(pools, 1);
+        }
+        if (mask->op == GGML_OP_NONE) {
+            dims.emplace(mask, 0);
+        }
+        if (keys->op == GGML_OP_RESHAPE && keys->src[0]->op == GGML_OP_GET_ROWS) {
+            const auto * pool_cells = keys->src[0]->src[1];
+            if (pool_cells->op == GGML_OP_NONE) {
+                dims.emplace(pool_cells, 0);
+            }
+        }
+    }
+    return dims;
+}
+
 void GgmlOvDecoder::compute_node_dynamic_dims() {
+    if (!m_is_static) {
+        const auto qsa_dims = get_qsa_dynamic_input_dims(m_cgraph);
+        m_node_dynamic_dims.insert(qsa_dims.begin(), qsa_dims.end());
+    }
+
     auto visit_node = [&](auto && self, ggml_tensor * node) -> void {
         if (!node) {
             return;

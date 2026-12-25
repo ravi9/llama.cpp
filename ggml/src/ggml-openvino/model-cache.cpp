@@ -458,7 +458,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 39 passes QSA row selections directly to sparse attention.
     // Version 40 uses a common activation layout for routed and shared experts on GPU.
     // Version 41 preserves zero output rows through reshape, repeat, and plane views.
-    h = fnv1a_u64(h, 41);
+    // Version 42 reads the QSA cache width and pool table lengths at runtime.
+    h = fnv1a_u64(h, 42);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

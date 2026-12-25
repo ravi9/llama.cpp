@@ -71,16 +71,24 @@ struct graph_key {
         for (int i = 0; i < n_leaves; ++i) {
             add_name(cgraph->leafs[i]->name);
         }
-        // QSA pool bounds and temporary mask shapes are captured when the graph is translated.
         const bool has_qsa = std::any_of(graph_nodes.begin(), graph_nodes.end(), [](const ggml_tensor * node) {
             return node->op == GGML_OP_LIGHTNING_INDEXER || strncmp(node->name, "indexer_k_raw-", 14) == 0;
         });
+        const auto qsa_dynamic_dims = has_qsa && !is_static ? GgmlOvDecoder::get_qsa_dynamic_input_dims(cgraph) :
+            std::unordered_map<const ggml_tensor *, int>{};
         std::unordered_set<const ggml_tensor *> recorded_qsa_inputs;
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
             add_name(node->name);
-            if (!is_static && node->op == GGML_OP_ROPE) {
+            if (!is_static && node->op == GGML_OP_ROPE &&
+                (!has_qsa || std::strcmp(node->src[1]->name, "inp_pos") == 0)) {
                 n_tokens = node->src[1]->ne[0] / GgmlOvDecoder::get_inp_pos_n_planes(node);
+            }
+            if (!is_static && node->op == GGML_OP_TOP_K_MASK && node->src[2]->op == GGML_OP_LIGHTNING_INDEXER) {
+                const auto picks = node->src[1]->ne[0];
+                const auto pools = node->src[3]->ne[1];
+                // Sparse attention uses a fixed row-list capacity. The full-visibility path skips scoring.
+                input_srcs.push_back("qsa_picks_" + std::to_string(picks) + ":" + std::to_string(picks == pools));
             }
             if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
                 // Node precision guards are part of the compiled graph, including in the dynamic disk cache.
@@ -96,8 +104,9 @@ struct graph_key {
                 const auto * root = src->view_src ? src->view_src : src;
                 if (has_qsa && (root->flags & GGML_TENSOR_FLAG_INPUT) && recorded_qsa_inputs.insert(root).second) {
                     std::string shape = "qsa_input_" + GgmlOvDecoder::get_tensor_name(cgraph, root);
+                    const auto dynamic = qsa_dynamic_dims.find(root);
                     for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
-                        shape += ":" + std::to_string(root->ne[dim]);
+                        shape += ":" + std::to_string(dynamic != qsa_dynamic_dims.end() && dynamic->second == dim ? -1 : root->ne[dim]);
                     }
                     input_srcs.push_back(std::move(shape));
                 }
