@@ -232,6 +232,18 @@ void ggml_openvino_kv_storage_clear(const void * base, size_t size, uint8_t valu
 // Check if running on a GPU (GPU, GPU.0, GPU.1, ...)
 bool ggml_openvino_is_gpu();
 
+// GGML_OPENVINO_CUSTOM_KERNELS: XML file of GPU custom kernels (openvino/kernels). True if the device is a GPU and the
+// file has a kernel for the OpenVINO op type `type`, e.g. "CustomQKVAttention".
+bool ggml_openvino_has_custom_kernel(const char * type);
+
+// The custom kernel XML file without its comments, then the kernel sources it names (empty without the file), for the
+// model cache key
+const std::string & ggml_openvino_custom_kernels_text();
+
+// True if every selected GPU has XMX units (GPU_HW_MATMUL capability) and is Xe2 or newer, for kernels with DPAS
+// instructions at subgroup size 16
+bool ggml_openvino_gpu_has_xmx();
+
 // Read n_seq_active and attention_size(_swa) from the KQ mask shape (off with GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK=1)
 bool ggml_openvino_shape_from_mask_enabled();
 
