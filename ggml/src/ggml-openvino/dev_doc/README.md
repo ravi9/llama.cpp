@@ -215,8 +215,8 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 ### In-process caches
 
 - Each backend context keeps its decoders and infer requests by `graph_key` (`utils.h`).
-- `graph_key` holds the node and leaf counts, the names of the first and last nodes, a hash of all node and leaf names, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, the shapes of inputs that another graph of a split model computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
-- On the dynamic path, the key omits the token dimension of external embedding inputs and of the inputs that come from another part of a split model. A one-token graph of a split model takes the key of the prompt graph. See [Split graphs](#split-graphs-cpu-layers).
+- `graph_key` holds the node and leaf counts, the names of the first and last nodes, a hash of all node and leaf names, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, flat Whisper KV buffers outside the OpenVINO buffer type or in device memory, the shapes of inputs that another graph computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
+- On the dynamic path, the key omits the token dimension of external embedding inputs that the decoder marks dynamic and of the inputs that come from another part of a split model. A one-token graph of a split model takes the key of the prompt graph. See [Split graphs](#split-graphs-cpu-layers).
 - `graph_key` does not hold the other external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
 - On a miss, the dynamic path looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
 
@@ -265,6 +265,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 - Cache entries are identified by file identity, size, modification and change timestamps, tensor offsets, graph structure, settings and OpenVINO version. The backend does not read the weight bytes to identify them.
 - Linux uses device and inode; Windows uses volume serial and file index.
 - A weight outside a file mapping (for example with non-mmap loading) has no file identity. A hash of its first and last 4 KiB identifies it.
+- The backend identifies a weight when it is uploaded, also when its buffer is marked as weights only after the upload (whisper.cpp). A weight that was uploaded in parts before that is identified at its first use.
 - In cache-only mode, only small weights (up to 64 MiB) may be outside a file mapping, for example the Bonsai 2 Hadamard matrix that the loader builds in memory. A larger one stops the backend with a hint to use `--load-mode mmap`.
 
 ### Import limits
@@ -320,6 +321,15 @@ Five variables control how the backend binds the attention KV cache. Their value
 - `1`: power-of-two windows when the graph input has more than 16 tokens, and coarser aligned steps for smaller batches. The step starts at 256 rows and doubles whenever the width reaches eight times the current step.
 - Example: at 33,024 GGML rows, the added rounding can expand attention to 40,960 rows for decode or 65,536 for a larger prefill input, subject to the context cap.
 - Added mask columns contain negative infinity.
+
+### Whisper KV cache
+
+- whisper.cpp keeps the K of all layers in one flat 1-D buffer, and the V in another one. A layer writes its new rows with a `CPY` and reads its rows as the K or V of a `FLASH_ATTN_EXT`.
+- On the dynamic stateless path, the backend binds only these rows, not the whole buffer (`GgmlOvDecoder::find_flat_kv_rows()`). A read is a model input bound over the rows of the layer (`kv_rows_n<i>`). A write is a model output that holds the new rows alone, bound over their place in the buffer (`kv_write_n<i>`). The host fills in the row indices. The encoder writes the rows of every layer to the same place, so only its last write is a model output.
+- The decoder graph only reads the cross-attention K and V. The backend keeps a copy of them in attention layout (`kv_heads_n<i>`), and fills it again only after a write into the buffer (`ggml_openvino_kv_heads_tensor()`). The copy needs as much memory as the cross-attention cache.
+- The encoder and the cross-attention graph are compiled for one audio context length (`audio_ctx`). Each backend context keeps their models for the last four lengths (`max_graphs_reading_other` in `utils.h`).
+- On the dynamic GPU path, these buffers are in USM host memory, so that the plugin binds the rows without a copy. whisper.cpp does not name them, so `ggml_backend_openvino_buffer_init_tensor()` recognizes them by their shape.
+- Split graphs, the static path (NPU), the stateful path, and graphs that do not match this pattern use the whole buffer.
 
 ## Split graphs (CPU layers)
 

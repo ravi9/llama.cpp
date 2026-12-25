@@ -28,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <openvino/core/any.hpp>
 #include <openvino/core/graph_util.hpp>
 #include <openvino/core/shape.hpp>
@@ -332,6 +333,7 @@ static std::string compiled_graph_key(const ggml_cgraph * graph,
     append(graph->n_nodes);
     for (int i = 0; i < graph->n_nodes; ++i) {
         visit(graph->nodes[i]);
+        append(decoder.is_flat_kv_heads_read(graph->nodes[i]));  // depends on the kind of the buffer
     }
     append(graph->n_leafs);
     for (int i = 0; i < graph->n_leafs; ++i) {
@@ -675,8 +677,10 @@ ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_d
         // own (smaller) shape.  Using the CPY shape here causes set_output_tensor to
         // fail with a shape-incompatibility error.  Use view_src's shape and data
         // pointer instead so the OV tensor matches the model output exactly.
+        // Not for new rows of whisper's flat KV buffer: that output is the rows alone, written over their place in the buffer (see GgmlOvDecoder::find_flat_kv_rows).
         if (ggml_tensor->op == GGML_OP_CPY && ggml_tensor->view_src != nullptr &&
-            ggml_nbytes(ggml_tensor) != ggml_nbytes(ggml_tensor->view_src)) {
+            ggml_nbytes(ggml_tensor) != ggml_nbytes(ggml_tensor->view_src) &&
+            !ggml_decoder->is_flat_kv_write(ggml_tensor)) {
             output_shape = GgmlOvDecoder::get_shape(ggml_tensor->view_src);
             output_data = ggml_tensor->view_src->data;
         } else {
@@ -693,7 +697,8 @@ ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_d
     // Not for a KV cache of several streams: bound to its own input memory, the GPU result is wrong.
     const bool multi_stream_kv = GgmlOvDecoder::is_kvcache(ggml_tensor, nullptr) && ggml_tensor->ne[2] > 1;
     if (!ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS") && !ggml_decoder->is_static() &&
-        !ggml_decoder->is_splited_model() && ggml_openvino_buffer_is_remote(ggml_tensor) && !multi_stream_kv) {
+        !ggml_decoder->is_splited_model() && !multi_stream_kv &&
+        (ggml_openvino_buffer_is_remote(ggml_tensor) || ggml_openvino_buffer_is_usm_host(ggml_tensor))) {
         auto resolved = output_data;
         if (ggml_tensor->extra != nullptr) {
             auto * base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
@@ -852,6 +857,22 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
     if ((ggml_decoder->is_splited_model() || permuted_input) && !ggml_is_contiguous(ggml_tensor)) {
         return make_contiguous_split_input_tensor(ggml_tensor, GgmlOvDecoder::get_shape(ggml_tensor));
     }
+    if (ggml_decoder->is_flat_kv_heads_read(ggml_tensor)) {
+        // the rows of one layer of whisper's flat KV buffer, from the copy kept in attention layout
+        return ggml_openvino_kv_heads_tensor(ggml_tensor, GgmlOvDecoder::get_ov_type(ggml_tensor));
+    }
+    if (ggml_decoder->is_flat_kv_read(ggml_tensor)) {
+        // the rows of one layer of whisper's flat KV buffer, read in place (see GgmlOvDecoder::find_flat_kv_rows)
+        const auto rows_type = GgmlOvDecoder::get_ov_type(ggml_tensor);
+        const ov::Shape rows_shape{1, (size_t) ggml_tensor->ne[1], (size_t) ggml_tensor->ne[2],
+                                   (size_t) ggml_tensor->ne[0]};
+        if (ggml_openvino_buffer_is_usm_host(ggml_tensor) || ggml_openvino_buffer_is_remote(ggml_tensor)) {
+            // GPU host or device memory: a remote tensor, which the plugin binds without a copy
+            auto context = ggml_openvino_get_remote_context(ggml_decoder->device)->as<ov::intel_gpu::ocl::ClContext>();
+            return context.create_tensor(rows_type, rows_shape, ggml_tensor->data);
+        }
+        return ov::Tensor(rows_type, rows_shape, ggml_tensor->data);
+    }
 
     if (ggml_tensor->extra != nullptr && !ggml_decoder->is_splited_model()) {
         auto * extra_base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
@@ -928,6 +949,10 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
             std::copy(values.begin(), values.end(), input_tensor.data<int32_t>());
         } else if (param_name == "rs_replay_commit_live") {
             *input_tensor.data<int32_t>() = extra_input->second.value != 0;
+        } else if (param_name.compare(0, 10, "kv_write_n") == 0) {
+            // the row indices of a write into whisper's flat KV buffer, from the first one (see GgmlOvDecoder::find_flat_kv_rows)
+            std::iota(input_tensor.data<int32_t>(), input_tensor.data<int32_t>() + input_tensor.get_size(),
+                      static_cast<int32_t>(extra_input->second.value));
         } else {
             if (extra_input->second.type == ov::element::i64) {
                 *input_tensor.data<int64_t>() = extra_input->second.value;
@@ -1421,7 +1446,8 @@ bool is_host_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder, const st
         return true;
     }
     const auto * t = ggml_decoder->get_input_ggml_tensor(name);
-    return t != nullptr && !ggml_openvino_buffer_is_remote(t);
+    return t != nullptr && !ggml_openvino_buffer_is_remote(t) && !ggml_openvino_buffer_is_usm_host(t) &&
+           !ggml_decoder->is_flat_kv_heads_read(t);
 }
 
 // Off until the OpenVINO GPU plugin is fixed: it writes out of bounds when a dynamic output it bound to USM host memory
@@ -2550,6 +2576,16 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     }
                 }
                 output_tensor = scratch;
+            } else if (ggml_openvino_buffer_is_usm_host(ggml_tensor) && !ggml_decoder->is_flat_kv_write(ggml_tensor)) {
+                // A tensor in GPU host memory that the graph does not write by rows (see GgmlOvDecoder::find_flat_kv_rows). The plugin fails when such an output shares memory with an input of the same call, so it gets a tensor of its own and is copied back.
+                auto & scratch = ggml_decoder->runtime_output_scratch[ov_output_names[i]];
+                const auto type = GgmlOvDecoder::get_ov_type(ggml_tensor);
+                const auto shape = GgmlOvDecoder::get_shape(ggml_tensor);
+                if (!scratch || scratch.get_element_type() != type || scratch.get_shape() != shape) {
+                    scratch = ov::Tensor(type, shape);
+                }
+                output_tensor = scratch;
+                staged_outputs.push_back({ggml_tensor->data, scratch.data(), scratch.get_byte_size()});
             } else {
                 output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
             }
@@ -4029,6 +4065,15 @@ enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) 
         };
         if (std::all_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, layout_only)) {
             return GGML_STATUS_SUCCESS;
+        }
+
+        // A node that computes into another tensor's memory (CPY, SET_ROWS, the in-place ops) changes a buffer that is not the graph's own. Count it, for the copies the backend keeps of such a buffer (ggml_openvino_kv_heads_tensor).
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (node->view_src != nullptr && node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE &&
+                node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
+                ggml_openvino_buffer_mark_written(node->view_src);
+            }
         }
 
         return is_static ? ov_graph_compute_static(cgraph, r_ctx) : ov_graph_compute_dynamic(cgraph, r_ctx);
