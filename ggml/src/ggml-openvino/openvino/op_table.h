@@ -48,6 +48,7 @@ GGML_OP_CONVERTER(translate_cpy);
 GGML_OP_CONVERTER(translate_argmax);
 GGML_OP_CONVERTER(translate_argsort);
 GGML_OP_CONVERTER(translate_top_k);
+GGML_OP_CONVERTER(translate_qsa_top_k_mask);
 GGML_OP_CONVERTER(translate_flash_attn_ext);
 GGML_OP_CONVERTER(translate_clamp);
 GGML_OP_CONVERTER(translate_pad);
