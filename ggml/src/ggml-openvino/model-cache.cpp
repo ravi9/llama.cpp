@@ -456,7 +456,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 37 uses separate position inputs for token and pooled-key RoPE.
     // Version 38 canonicalizes the gated residual read pattern on GPU.
     // Version 39 passes QSA row selections directly to sparse attention.
-    h = fnv1a_u64(h, 39);
+    // Version 40 uses a common activation layout for routed and shared experts on GPU.
+    h = fnv1a_u64(h, 40);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

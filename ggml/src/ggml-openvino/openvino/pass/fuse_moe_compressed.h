@@ -15,6 +15,13 @@ public:
     FuseMoeCompressed();
 };
 
+// Use the routed activation and rank for the shared expert so the GPU plugin can fuse them.
+class CanonicalizeMoeSharedExpert : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("ov::frontend::ggml::pass::CanonicalizeMoeSharedExpert")
+    CanonicalizeMoeSharedExpert();
+};
+
 // Folds the MoE expert block emitted for a model whose gate and up projections share one
 // fused MUL_MAT_ID weight (gemma-4: one GatherMatmul + Slice/Slice split, GEGLU activation)
 // into a single ov::op::internal::MOECompressed, GEMM3_SWIGLU/GEGLU_TANH. Splits the fused

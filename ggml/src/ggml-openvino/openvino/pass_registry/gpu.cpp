@@ -25,6 +25,7 @@ void register_gpu_passes(ov::pass::Manager & manager, const GraphTraits & traits
         manager.register_pass<pass::FuseMoeRouter>();
         manager.register_pass<pass::ConvertPackedMxfp4MatMul>();
         manager.register_pass<pass::FuseMoeCompressed>();
+        manager.register_pass<pass::CanonicalizeMoeSharedExpert>();
         // Same fusion for models whose gate and up projections share one fused expert
         // weight (gemma-4). It only matches that shape and only when the experts carry an
         // integer zero point, so it is a no-op on the separate-gate/up models above.
