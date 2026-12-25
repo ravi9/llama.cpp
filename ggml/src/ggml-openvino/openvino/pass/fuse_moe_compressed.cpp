@@ -16,9 +16,11 @@
 #include <openvino/op/convert.hpp>
 #include <openvino/op/gather.hpp>
 #include <openvino/op/gelu.hpp>
+#include <openvino/op/matmul.hpp>
 #include <openvino/op/multiply.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
+#include <openvino/op/sigmoid.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/squeeze.hpp>
 #include <openvino/op/subtract.hpp>
@@ -358,6 +360,104 @@ FuseMoeCompressed::FuseMoeCompressed() {
     };
 
     register_matcher(std::make_shared<Matcher>(root_m, "ov::frontend::ggml::pass::FuseMoeCompressed"), callback);
+}
+
+CanonicalizeMoeSharedExpert::CanonicalizeMoeSharedExpert() {
+    using namespace ov::pass::pattern;
+    using MatMul = ov::op::v0::MatMul;
+    using Reshape = ov::op::v1::Reshape;
+    using Constant = ov::op::v0::Constant;
+    using MOE = ov::op::internal::MOECompressed;
+
+    auto routed = wrap_type<MOE>();
+    auto routed_out = wrap_type<ov::op::v0::Unsqueeze>({routed, any_input()});
+    auto shared_input = any_input();
+    auto gate = wrap_type<MatMul>({shared_input, any_input()});
+    auto up = wrap_type<MatMul>({shared_input, any_input()});
+    auto swish = wrap_type<ov::op::v4::Swish>({gate});
+    auto activated = wrap_type<ov::op::v1::Multiply>({swish, up});
+    auto down = wrap_type<MatMul>({activated, any_input()});
+    auto routing = wrap_type<MatMul>({shared_input, any_input()});
+    auto sigmoid = wrap_type<ov::op::v0::Sigmoid>({routing});
+    auto shared_out = wrap_type<ov::op::v1::Multiply>({down, sigmoid});
+    auto sum = wrap_type<ov::op::v1::Add>({routed_out, shared_out});
+
+    auto callback = [=](Matcher & m) {
+        const auto & pm = m.get_pattern_value_map();
+        const auto moe = ov::as_type_ptr<MOE>(pm.at(routed).get_node_shared_ptr());
+        const auto & config = moe->get_config();
+        if (moe->get_input_size() != 12 || config.num_shared_expert != 0 || config.group_size != 64 ||
+            config.expert_type != MOE::Expert_type::GEMM3_SWIGLU || config.activation_type != MOE::Activation_type::SWIGLU ||
+            moe->output(0).get_target_inputs().size() != 1 || pm.at(routed_out).get_target_inputs().size() != 1) {
+            return false;
+        }
+
+        const auto root = m.get_match_root();
+        const auto hidden = moe->input_value(0);
+        const auto & shape = hidden.get_partial_shape();
+        const auto axis = ov::as_type_ptr<Constant>(pm.at(routed_out).get_node_shared_ptr()->get_input_node_shared_ptr(1));
+        if (shape.rank() != 3 || shape[0] != 1 || shape[2] != static_cast<int64_t>(config.hidden_size) ||
+            !axis || axis->cast_vector<int64_t>() != std::vector<int64_t>{1} ||
+            !pm.at(shared_out).get_partial_shape().same_scheme(root->get_output_partial_shape(0)) ||
+            !pm.at(routed_out).get_partial_shape().same_scheme(root->get_output_partial_shape(0))) {
+            return false;
+        }
+
+        // GatherMatmul puts the token axis before a singleton. FuseMoeCompressed swaps those axes back.
+        const auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(hidden.get_node_shared_ptr());
+        const auto order = transpose ? ov::as_type_ptr<Constant>(transpose->get_input_node_shared_ptr(1)) : nullptr;
+        if (!order || order->cast_vector<int64_t>() != std::vector<int64_t>{1, 0, 2}) {
+            return false;
+        }
+        auto source = transpose->input_value(0);
+        while (auto view = ov::as_type_ptr<Reshape>(source.get_node_shared_ptr())) {
+            source = view->input_value(0);
+        }
+        if (source != pm.at(shared_input)) {
+            return false;
+        }
+
+        const auto check_matmul = [&](const std::shared_ptr<ov::Node> & pattern, size_t rows, size_t cols, bool compressed) {
+            auto mm = ov::as_type_ptr<MatMul>(pm.at(pattern).get_node_shared_ptr());
+            const auto weight = mm->input_value(1);
+            if (mm->get_transpose_a() || !mm->get_transpose_b() || weight.get_partial_shape() != ov::Shape{rows, cols}) {
+                return false;
+            }
+            if (!compressed) {
+                return ov::is_type<Constant>(weight.get_node()) && weight.get_element_type().is_real();
+            }
+            const auto data = unwrap_dequant(weight);
+            return data.ok && !data.has_zp && data.weight.get_element_type() == ov::element::i8 &&
+                   data.weight.get_shape() == ov::Shape{rows, cols} && data.scale.get_shape() == ov::Shape{rows, 1};
+        };
+        if (!check_matmul(gate, config.inter_size, config.hidden_size, true) ||
+            !check_matmul(up, config.inter_size, config.hidden_size, true) ||
+            !check_matmul(down, config.hidden_size, config.inter_size, true) ||
+            !check_matmul(routing, 1, config.hidden_size, false)) {
+            return false;
+        }
+
+        const auto clone = [&](const std::shared_ptr<ov::Node> & pattern, const ov::OutputVector & args) {
+            return pm.at(pattern).get_node_shared_ptr()->clone_with_new_inputs(args);
+        };
+        const auto project = [&](const std::shared_ptr<ov::Node> & pattern, const ov::Output<ov::Node> & input) {
+            return clone(pattern, {input, pm.at(pattern).get_node_shared_ptr()->input_value(1)});
+        };
+
+        auto projected = clone(activated, {clone(swish, {project(gate, hidden)}), project(up, hidden)});
+        auto shared = clone(shared_out, {project(down, projected), clone(sigmoid, {project(routing, hidden)})});
+        auto result = std::make_shared<ov::op::v1::Add>(moe, shared);
+        auto out = std::make_shared<ov::op::v0::Unsqueeze>(result, axis);
+        if (!out->get_output_partial_shape(0).same_scheme(root->get_output_partial_shape(0))) {
+            return false;
+        }
+        out->set_friendly_name(root->get_friendly_name());
+        ov::copy_runtime_info(m.get_matched_nodes(), {result, out});
+        ov::replace_node(root, out);
+        return true;
+    };
+
+    register_matcher(std::make_shared<Matcher>(sum, "CanonicalizeMoeSharedExpert"), callback);
 }
 
 FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
