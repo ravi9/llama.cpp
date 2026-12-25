@@ -632,6 +632,33 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
         return input;
     }
 
+    // A plane view of [1, tokens, planes, width] moves the token axis to [1, 1, tokens, width].
+    // Select the plane by its byte offset even when the token dimension is zero.
+    if (!context.is_static() && view_input_size == 1 && input.get_partial_shape().rank() == 4) {
+        const auto source = context.get_view_input_src_ggml_shape(input_index, 0);
+        const auto view = context.get_view_input_ggml_shape(input_index, 0);
+        const auto source_stride = context.get_view_input_src_stride(input_index, 0);
+        const auto view_stride = context.get_view_input_stride(input_index, 0);
+        const auto source_offset = context.get_view_input_src_offset(input_index, 0);
+        const auto offset = context.get_view_input_offset(input_index, 0);
+        const auto input_shape = input.get_partial_shape();
+        if (source.size() == 4 && view.size() == 4 && source_stride.size() == 4 && view_stride.size() == 4 &&
+            source[0] == 1 && view[0] == 1 && view[1] == 1 && view[2] == source[1] && view[3] == source[3] &&
+            source[2] > 1 && input_shape[2] == static_cast<int64_t>(source[2]) &&
+            view_stride[2] == source_stride[1] && view_stride[3] == source_stride[3] &&
+            source_stride[2] > 0 && offset >= source_offset) {
+            const size_t relative_offset = offset - source_offset;
+            const size_t plane = relative_offset / source_stride[2];
+            if (relative_offset % source_stride[2] == 0 && plane < source[2]) {
+                auto selected = std::make_shared<ov::op::v8::Gather>(input,
+                    ov::op::v0::Constant::create(ov::element::i64, {}, {plane}),
+                    ov::op::v0::Constant::create(ov::element::i64, {}, {2}));
+                return std::make_shared<ov::op::v0::Unsqueeze>(selected,
+                    ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+            }
+        }
+    }
+
     // The two head splits below read the view's dim 1 as heads. With one token, a plain column split (LFM2's
     // [n, n_tokens] of [3n, n_tokens]) has the same shapes and strides, so they apply only when dim 1 is not the
     // token dim.
