@@ -600,9 +600,18 @@ function gg_run_test_backend_ops {
     fi
     local args_extra="-j ${n_jobs}"
 
-    # TODO: OpenVINO GPU plugin crashes (CL_OUT_OF_RESOURCES) with 2 concurrent workers on GPU.
-    if [ ! -z "${GG_BUILD_OPENVINO}" ] && [ "${GGML_OPENVINO_DEVICE:-}" = "GPU" ]; then
-        args_extra=""
+    if [ ! -z "${GG_BUILD_OPENVINO}" ]; then
+        # TODO: OpenVINO GPU plugin crashes (CL_OUT_OF_RESOURCES) with 2 concurrent workers on GPU.
+        if [ "${GGML_OPENVINO_DEVICE:-}" = "GPU" ]; then
+            args_extra=""
+        fi
+        # Only test the selected OpenVINO device; unselected devices report every op as
+        # unsupported and bloat the log.
+        local ov_dev
+        ov_dev=$(./bin/llama-cli --list-devices | awk '/^[[:space:]]+OPENVINO[0-9]+:.*\(selected\)/ { sub(/:.*/, "", $1); print $1; exit }')
+        if [ -n "${ov_dev}" ]; then
+            args_extra="${args_extra} -b ${ov_dev}"
+        fi
     fi
 
     # TODO: reduce the test-backend-ops timeout to 1800s
