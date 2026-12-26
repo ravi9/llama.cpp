@@ -768,10 +768,11 @@ ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_d
     }
 
     // Reuse the caller-owned full-cache binding when its shape and storage match.
-    // Not for a KV cache of several streams: bound to its own input memory, the GPU result is wrong.
-    const bool multi_stream_kv = GgmlOvDecoder::is_kvcache(ggml_tensor, nullptr) && ggml_tensor->ne[2] > 1;
+    // Not for a full KV cache (the 4-D and sliced ones return above): bound to its own input memory, the GPU
+    // result is wrong, with several streams or when the same graph runs again (test-llama-archs gpt2, mpt).
+    const bool full_kv = GgmlOvDecoder::is_kvcache(ggml_tensor, nullptr);
     if (!ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS") && !ggml_decoder->is_static() &&
-        !ggml_decoder->is_splited_model() && !multi_stream_kv &&
+        !ggml_decoder->is_splited_model() && !full_kv &&
         (ggml_openvino_buffer_is_remote(ggml_tensor) || ggml_openvino_buffer_is_usm_host(ggml_tensor))) {
         auto resolved = output_data;
         if (ggml_tensor->extra != nullptr) {
