@@ -2420,6 +2420,9 @@ void GgmlOvDecoder::add_extra_inputs() {
     if (m_model_params.qsa_kv_capacity > 0 && m_model_params.qsa_kv_capacity <= INT32_MAX) {
         m_model_extra_inputs["qsa_kv_capacity"] = {ov::element::i64, ov::Shape{1}, m_model_params.qsa_kv_capacity,
                                                    false, {}, -1};
+        if (m_model_params.n_seq > 1) {
+            m_model_extra_inputs["qsa_split_kv"] = {ov::element::i64, ov::Shape{1}, m_model_params.n_seq, false, {}, -1};
+        }
     }
     for (const auto & [name, picks] : m_compute_params.qsa_top_k) {
         create_1d_input("qsa_top_k_" + name, picks);

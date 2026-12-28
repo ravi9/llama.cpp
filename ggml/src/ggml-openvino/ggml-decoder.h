@@ -74,7 +74,8 @@ struct ModelParams {
     // swa_layers: the masks and KV write indices of these layers are separate graph inputs
     bool can_reuse_dynamically(const ModelParams & other) const {
         return same_rope_params(other) && n_rs_slots == other.n_rs_slots && has_rs_rollback == other.has_rs_rollback &&
-               swa_layers == other.swa_layers && qsa_kv_capacity == other.qsa_kv_capacity;
+               swa_layers == other.swa_layers && qsa_kv_capacity == other.qsa_kv_capacity &&
+               (qsa_kv_capacity == 0 || n_seq == other.n_seq);
     }
 
     bool can_reuse_statically(const ModelParams & other) const {
@@ -830,9 +831,18 @@ public:
             return false;
         }
         const ggml_tensor * buf = dst->view_src;
-        return buf != nullptr && buf->op == GGML_OP_NONE && !is_recurrent_cache(buf) && buf->ne[2] == 1 &&
-               buf->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 && dst->ne[0] < buf->ne[0] &&
-               dst->nb[0] == buf->nb[0] && dst->nb[1] == buf->nb[1] && dst->ne[1] == buf->ne[1];
+        if (buf == nullptr || buf->op != GGML_OP_NONE || is_recurrent_cache(buf) || buf->ne[3] != 1 ||
+            dst->ne[2] != 1 || dst->ne[3] != 1 || dst->ne[0] >= buf->ne[0] ||
+            dst->nb[0] != buf->nb[0] || dst->nb[1] != buf->nb[1]) {
+            return false;
+        }
+        if (buf->ne[2] == 1) {
+            return dst->ne[1] == buf->ne[1];
+        }
+        // The indexer exposes all split streams as one row table.
+        return is_indexer_cache(buf) && ggml_is_contiguous(buf) && dst->ne[1] == buf->ne[1] * buf->ne[2] &&
+               dst->view_offs % buf->nb[0] == 0 &&
+               dst->view_offs / buf->nb[0] <= static_cast<size_t>(buf->ne[0] - dst->ne[0]);
     }
 
     static bool is_column_set_rows(const ggml_tensor * node) {

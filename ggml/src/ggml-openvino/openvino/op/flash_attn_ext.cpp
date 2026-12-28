@@ -165,7 +165,7 @@ static ov::Output<ov::Node> translate_qsa_attention(const ov::Output<ov::Node> &
             padded, ov::op::v0::Constant::create(i32, {1}, {0}), capacity,
             ov::op::v0::Constant::create(i32, {1}, {1}), row_axis);
         selection.rows = std::make_shared<ov::op::v1::Reshape>(
-            clipped, ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {0, 0, -1, kv_capacity}), true);
+            clipped, ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {0, 1, -1, kv_capacity}), true);
     }
     const auto axis = ov::op::v0::Constant::create(i32, {1}, {2});
     const auto query_length = std::make_shared<ov::op::v8::Gather>(
@@ -277,7 +277,7 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
             ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {0, num_heads, -1, head_size}), true);
         const auto kv_capacity = ov::as_type_ptr<ov::op::v0::Constant>(
             context.get_input("qsa_kv_capacity").get_node_shared_ptr())->cast_vector<int64_t>()[0];
-        auto sparse = translate_qsa_attention(query, k, v, mask, scale_node, kv_capacity, q_shape[0] == 1 && k_shape[0] == 1);
+        auto sparse = translate_qsa_attention(query, k, v, mask, scale_node, kv_capacity, !context.has_input("qsa_split_kv"));
         auto transposed = std::make_shared<ov::op::v1::Transpose>(
             sparse, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
         res = std::make_shared<ov::op::v0::Convert>(transposed, ov::element::f32);

@@ -102,11 +102,12 @@ OutputVector translate_reshape(const NodeContext & context) {
         shape = {1, 1, 1, -1};
         break;
     case 12:
-        if (shape[0] == 1) {
+        if (!context.has_input("qsa_split_kv")) {
             return {input};
         }
         new_shape_node = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
-            ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{shape[0], 1, -1}),
+            context.get_input("n_seq_active"),
+            ov::op::v0::Constant::create(ov::element::i64, {2}, {1, -1}),
             get_dimensions(input.get_node_shared_ptr(), {3})}, 0);
         break;
     case 13:
