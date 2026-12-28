@@ -92,12 +92,15 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
 
     size_t nels = ggml_nelements(tensor);
     std::vector<float> data(nels);
+    const char * seed = std::getenv("LLAMA_TEST_BACKEND_OPS_UNIFORM_SEED");
     {
         // parallel initialization
-        static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
+        static const size_t n_threads = seed && *seed ? 1 :
+            std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
 
         auto init_thread = [&](size_t start, size_t end) {
-            thread_local std::default_random_engine gen(std::random_device{}());
+            thread_local std::default_random_engine gen(seed && *seed ? std::strtoul(seed, nullptr, 10) :
+                                                                         std::random_device{}());
             std::uniform_real_distribution<float> distribution(min, max);
             for (size_t i = start; i < end; i++) {
                 data[i] = distribution(gen);
