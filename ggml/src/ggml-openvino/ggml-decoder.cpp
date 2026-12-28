@@ -828,6 +828,34 @@ static bool is_gdn_output_gate_view(const ggml_tensor * node, const ggml_cgraph 
     return false;
 }
 
+// The packed GDN projections store token rows before they are split into active sequences.
+static int packed_gdn_projection_view(const ggml_tensor * node) {
+    if (node->op != GGML_OP_VIEW) {
+        return 0;
+    }
+    const auto * src = node->src[0];
+    if (src->op == GGML_OP_VIEW && std::strncmp(src->name, "z-", 2) == 0 &&
+        std::strncmp(src->src[0]->name, "linear_attn_qkvz-", 17) == 0) {
+        return 11;
+    }
+    if (src->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    if (std::strncmp(node->name, "linear_attn_qkv_mixed-", 22) == 0 &&
+        std::strncmp(node->src[0]->name, "linear_attn_qkvz-", 17) == 0) {
+        return 10;
+    }
+    if (std::strncmp(node->src[0]->name, "beta_alpha-", 11) == 0) {
+        if (std::strncmp(node->name, "alpha-", 6) == 0) {
+            return 10;
+        }
+        if (std::strncmp(node->name, "beta-", 5) == 0) {
+            return 11;
+        }
+    }
+    return 0;
+}
+
 int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
     int op_case = 0;
     switch (node->op) {
@@ -837,6 +865,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         auto name = std::string(node->name);
         auto * src = node->src[0];
+        if (!m_is_static && src->op == GGML_OP_CONV_2D_DW &&
+            src->ne[1] == 1 && node->ne[0] == src->ne[0] &&
+            node->ne[1] == src->ne[2] && node->ne[2] == src->ne[3] && node->ne[3] == 1) {
+            return 13;
+        }
         if (!m_is_static && src->op == GGML_OP_TOP_K_MASK) {
             return 12;
         }
@@ -863,6 +896,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         bool recurrent_sequence = false;
         for (int i = 0; i < m_cgraph->n_nodes && !recurrent_sequence; ++i) {
             const auto * consumer = m_cgraph->nodes[i];
+            if (!m_is_static && consumer->op == GGML_OP_CONV_2D_DW && consumer->src[1] == node &&
+                src->op == GGML_OP_CONCAT && src->ne[3] == 1 && node->ne[1] == 1 &&
+                node->ne[0] == src->ne[0] && node->ne[2] == src->ne[1] && node->ne[3] == src->ne[2]) {
+                return 14;
+            }
             if (consumer->op == GGML_OP_ROPE && consumer->src[1] == node) {
                 return 11;
             } else if (consumer->op == GGML_OP_MUL_MAT_ID && consumer->src[1] == node) {
@@ -877,6 +915,10 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                         return 10;
                     }
                 }
+            } else if (!m_is_static && consumer->op == GGML_OP_CONCAT &&
+                       std::strncmp(consumer->src[0]->name, "conv_state_at-", 14) == 0 &&
+                       consumer->src[1]->op == GGML_OP_TRANSPOSE && consumer->src[1]->src[0] == node) {
+                recurrent_sequence = true;
             } else if (consumer->op == GGML_OP_SSM_CONV) {
                 const auto * concat = consumer->src[0];
                 if (concat->op == GGML_OP_CONCAT && concat->src[1]->op == GGML_OP_TRANSPOSE) {
@@ -947,6 +989,9 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         const auto it = m_node_dynamic_dims.find(const_cast<ggml_tensor *>(node));
         const int dynamic_dim = it != m_node_dynamic_dims.end() ? it->second : -1;
+        if (!m_is_static && dynamic_dim == 0 && ggml_nrows(node) == 1) {
+            return 0;
+        }
         // op_case 5 flattens to [x, n_tokens]; a deeper dynamic dim means the size match above held only because
         // there is one token, e.g. the last-layer expert groups with a single output row. op_case 3 ([n] -> [1, n])
         // matches the same way, e.g. the last-layer expert probabilities [n_expert, 1] -> [1, n_expert, 1]
@@ -1127,6 +1172,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         if (m_flat_kv_bufs.count(node->view_src) != 0) {
             return 8;  // the place a CPY writes such rows to: nothing to translate
+        }
+        if (!m_naive && !m_is_static && m_compute_params.s_copy_active_slot_len > 0) {
+            if (const int packed = packed_gdn_projection_view(node)) {
+                return packed;
+            }
         }
         if (!m_naive && !m_is_static && is_gdn_output_gate_view(node, m_cgraph)) {
             return 5;
@@ -1828,6 +1878,9 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             const bool layer_is_swa = std::find(model_params.swa_layers.begin(), model_params.swa_layers.end(),
                                                 layer) != model_params.swa_layers.end();
 
+            if (!is_static && std::strncmp(mask->name, "kq_mask_qsa-", 12) == 0) {
+                model_params.qsa_kv_capacity = std::max(model_params.qsa_kv_capacity, cache_k->ne[1]);
+            }
             model_params.kv_buffer_ctx_id = ggml_backend_openvino_buffer_get_ctx_id(cache_k->buffer);
             model_params.n_heads_kv_per_layer[layer] = cache_k_permute->ne[2];
             if (layer_is_swa) {
@@ -1910,6 +1963,10 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             model_params.state_size = node->src[0]->ne[0];
             model_params.has_rs_rollback |= node->op_params[0] > 1;
             compute_params.gdn_attention_rows[get_tensor_ov_name(cgraph, node)] = node->src[2]->ne[2] * node->src[2]->ne[3];
+        }
+        if (!is_static && node->op == GGML_OP_TOP_K && node->src[0]->op == GGML_OP_LIGHTNING_INDEXER &&
+            std::strncmp(node->name, "indexer_top_k-", 14) == 0) {
+            compute_params.qsa_top_k[get_tensor_ov_name(cgraph, node)] = node->ne[0];
         }
         if (is_sampling_view(node)) {
             compute_params.sampling_rows[get_tensor_ov_name(cgraph, node)] =
@@ -2258,6 +2315,12 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
         !is_quantized_kvcache(input)) {
         input_shape[3 - dynamic_dim_index] = -1;
     }
+    if (!m_is_static && op->op == GGML_OP_LIGHTNING_INDEXER && op->src[3] == input &&
+        input->op == GGML_OP_NONE && (input->flags & GGML_TENSOR_FLAG_INPUT)) {
+        // The visibility mask spans both the query tokens and the padded pool table.
+        input_shape[2] = -1;
+        input_shape[3] = -1;
+    }
     // A static cacheless (encoder) graph pads K and V up to the mask width (TAG_NO_CACHE_PAD, see translate_pad), so
     // its softmax mask keeps the width set above.
     const bool static_cacheless = m_is_static && m_model_params.is_cacheless_attn;
@@ -2354,6 +2417,13 @@ void GgmlOvDecoder::add_extra_inputs() {
         m_model_extra_inputs[name] = {ov::element::i64, ov::Shape{1}, value, force_parameter || !m_is_static, {}, -1};
     };
 
+    if (m_model_params.qsa_kv_capacity > 0 && m_model_params.qsa_kv_capacity <= INT32_MAX) {
+        m_model_extra_inputs["qsa_kv_capacity"] = {ov::element::i64, ov::Shape{1}, m_model_params.qsa_kv_capacity,
+                                                   false, {}, -1};
+    }
+    for (const auto & [name, picks] : m_compute_params.qsa_top_k) {
+        create_1d_input("qsa_top_k_" + name, picks);
+    }
     for (const auto & [name, shape] : m_compute_params.vision_shapes) {
         m_model_extra_inputs[name] = {ov::element::i64, ov::Shape{shape.size()}, 0, true, {}, -1};
     }
@@ -3477,6 +3547,15 @@ ov::PartialShape GgmlOvDecoder::get_view_input_ov_shape(int node_idx,
             auto * tensor = it->second[view_index].second;
             ov::PartialShape shape = ov::PartialShape{get_shape(tensor)};
 
+            if (!m_is_static && m_compute_params.s_copy_active_slot_len > 0) {
+                const int packed = packed_gdn_projection_view(tensor);
+                if (packed != 0) {
+                    shape[packed == 10 ? 2 : 0] = -1;
+                    shape[1] = -1;
+                    return shape;
+                }
+            }
+
             // Check if this tensor has a dynamic dimension
             auto dynamic_it = m_node_dynamic_dims.find(tensor);
             if (dynamic_it != m_node_dynamic_dims.end() && dynamic_it->second != -1) {
@@ -3762,46 +3841,40 @@ bool GgmlOvDecoder::has_fixed_split_input(int64_t n_tokens) const {
            });
 }
 
-std::unordered_map<const ggml_tensor *, int> GgmlOvDecoder::get_qsa_dynamic_input_dims(const ggml_cgraph * cgraph) {
-    std::unordered_map<const ggml_tensor *, int> dims;
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const auto * node = cgraph->nodes[i];
-        if (node->op != GGML_OP_TOP_K_MASK || node->src[0]->op != GGML_OP_FILL ||
-            node->src[2]->op != GGML_OP_LIGHTNING_INDEXER) {
-            continue;
-        }
-        const auto * keep = node->src[0]->src[0];
-        const auto * pools = node->src[3];
-        const auto * score = node->src[2];
-        const auto * mask = score->src[3];
-        const auto * keys = score->src[1];
-        if (keep->op == GGML_OP_NONE) {
-            dims.emplace(keep, 0);
-        }
-        if (pools->op == GGML_OP_NONE) {
-            dims.emplace(pools, 1);
-        }
-        if (mask->op == GGML_OP_NONE) {
-            dims.emplace(mask, 0);
-        }
-        if (keys->op == GGML_OP_RESHAPE && keys->src[0]->op == GGML_OP_GET_ROWS) {
-            const auto * pool_cells = keys->src[0]->src[1];
-            if (pool_cells->op == GGML_OP_NONE) {
-                dims.emplace(pool_cells, 0);
-            }
-        }
-    }
-    return dims;
-}
-
 void GgmlOvDecoder::compute_node_dynamic_dims() {
     // number of elements of `dim` and all dims after it
     auto n_from_dim = [](const ggml_tensor * tensor, int dim) {
         return std::accumulate(tensor->ne + dim, tensor->ne + GGML_MAX_DIMS, int64_t(1), std::multiplies<int64_t>());
     };
     if (!m_is_static) {
-        const auto qsa_dims = get_qsa_dynamic_input_dims(m_cgraph);
-        m_node_dynamic_dims.insert(qsa_dims.begin(), qsa_dims.end());
+        for (int i = 0; i < m_cgraph->n_nodes; ++i) {
+            const auto * node = m_cgraph->nodes[i];
+            if (node->op == GGML_OP_TOP_K_MASK && node->src[0]->op == GGML_OP_FILL &&
+                node->src[2]->op == GGML_OP_LIGHTNING_INDEXER) {
+                const auto * score = node->src[2];
+                const auto * keys = score->src[1];
+                m_node_dynamic_dims.emplace(node->src[0]->src[0], 0);
+                m_node_dynamic_dims.emplace(node->src[3], 1);  // pool table
+                m_node_dynamic_dims.emplace(node->src[4], 1);  // per-token tail
+                if (score->src[2]->op == GGML_OP_FILL) {
+                    m_node_dynamic_dims.emplace(score->src[2]->src[0], 1);
+                }
+                if (keys->op == GGML_OP_RESHAPE && keys->src[0]->op == GGML_OP_GET_ROWS) {
+                    m_node_dynamic_dims.emplace(keys->src[0]->src[1], 0);
+                }
+            }
+            if (node->op == GGML_OP_CONCAT && std::strncmp(node->src[0]->name, "indexer_k_raw-", 14) == 0 &&
+                node->src[1]->op == GGML_OP_FILL) {
+                m_node_dynamic_dims.emplace(node->src[1]->src[0], 1);
+            }
+            if (node->op == GGML_OP_GET_ROWS && node->src[0]->op == GGML_OP_VIEW &&
+                node->src[1]->op == GGML_OP_RESHAPE && node->src[0]->view_src &&
+                std::strncmp(node->src[0]->view_src->name, "cache_idx_k_l", 13) == 0) {
+                // The gather uses a flattened [block size, new pools] member table.
+                m_node_dynamic_dims.emplace(node->src[1]->src[0], 1);
+                m_node_dynamic_dims.emplace(node->src[1], 0);
+            }
+        }
     }
 
     auto visit_node = [&](auto && self, ggml_tensor * node) -> void {
@@ -3909,6 +3982,13 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             }
             break;
         case GGML_OP_VIEW: {
+            m_node_dynamic_dims[node] = -1;
+            if (!m_is_static && m_compute_params.s_copy_active_slot_len > 0) {
+                if (const int packed = packed_gdn_projection_view(node)) {
+                    m_node_dynamic_dims[node] = packed == 11 ? 2 : 1;
+                    break;
+                }
+            }
             if (is_sampling_view(node)) {
                 m_node_dynamic_dims[node] = -1;
                 break;

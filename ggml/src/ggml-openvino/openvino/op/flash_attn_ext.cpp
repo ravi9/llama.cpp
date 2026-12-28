@@ -130,7 +130,7 @@ static ov::Output<ov::Node> translate_qsa_attention(const ov::Output<ov::Node> &
                                                     const ov::Output<ov::Node> & value,
                                                     const ov::Output<ov::Node> & mask,
                                                     const ov::Output<ov::Node> & scale,
-                                                    int32_t max_selected,
+                                                    int64_t kv_capacity,
                                                     bool single_stream) {
     using ov::element::i32;
     const auto scalar = [](int32_t v) { return ov::op::v0::Constant::create(i32, {}, {v}); };
@@ -143,11 +143,29 @@ static ov::Output<ov::Node> translate_qsa_attention(const ov::Output<ov::Node> &
         const auto visible = std::make_shared<ov::op::v1::Equal>(
             mask, ov::op::v0::Constant::create(mask.get_element_type(), {}, {0}));
         const auto candidates = std::make_shared<ov::op::v1::Select>(visible, rows, scalar(INT32_MAX));
-        const auto capacity = std::make_shared<ov::op::v1::Minimum>(width, scalar(max_selected));
         const auto selected = std::make_shared<ov::op::v11::TopK>(
-            candidates, capacity, -1, ov::op::TopKMode::MIN, ov::op::TopKSortType::SORT_VALUES, i32);
+            candidates, width, -1, ov::op::TopKMode::MIN, ov::op::TopKSortType::SORT_VALUES, i32);
         selection = {selected->output(0), std::make_shared<ov::op::v1::ReduceSum>(
             std::make_shared<ov::op::v0::Convert>(visible, i32), scalar(-1), false)};
+    }
+    if (selection.rows.get_partial_shape()[3].is_dynamic()) {
+        // SparseSDPA specializes the row-list pitch. Valid physical rows are unique and fit in the KV allocation.
+        const auto zero = ov::op::v0::Constant::create(i32, {4}, {0});
+        const auto prefix = ov::op::v0::Constant::create(i32, {3}, {0, 0, 0});
+        const auto row_axis = ov::op::v0::Constant::create(i32, {1}, {3});
+        const auto capacity = ov::op::v0::Constant::create(i32, {1}, {kv_capacity});
+        const auto width = std::make_shared<ov::op::v8::Gather>(
+            std::make_shared<ov::op::v3::ShapeOf>(selection.rows, i32), row_axis, scalar(0));
+        const auto extra = std::make_shared<ov::op::v1::Maximum>(
+            std::make_shared<ov::op::v1::Subtract>(capacity, width), scalar(0));
+        const auto pad_end = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{prefix, extra}, 0);
+        auto padded = std::make_shared<ov::op::v12::Pad>(
+            selection.rows, zero, pad_end, scalar(INT32_MAX), ov::op::PadMode::CONSTANT);
+        auto clipped = std::make_shared<ov::op::v8::Slice>(
+            padded, ov::op::v0::Constant::create(i32, {1}, {0}), capacity,
+            ov::op::v0::Constant::create(i32, {1}, {1}), row_axis);
+        selection.rows = std::make_shared<ov::op::v1::Reshape>(
+            clipped, ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {0, 0, -1, kv_capacity}), true);
     }
     const auto axis = ov::op::v0::Constant::create(i32, {1}, {2});
     const auto query_length = std::make_shared<ov::op::v8::Gather>(
@@ -251,14 +269,15 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     const int64_t factor = num_heads / num_heads_kv;
 
 #ifdef GGML_OPENVINO_HAS_SPARSE_ATTENTION
-    const int32_t max_selected = context.get_output_op_params()[4];
     if (ggml_openvino_is_gpu() && !context.is_static() && !context.is_stateful() && has_mask && !has_sink &&
-        max_selected > 0 && logit_softcap == 0.0f && context.get_input_names()[3].rfind("kq_mask_qsa-", 0) == 0 &&
+        context.has_input("qsa_kv_capacity") && logit_softcap == 0.0f && context.get_input_names()[3].rfind("kq_mask_qsa-", 0) == 0 &&
         head_size % 16 == 0 && v_shape[3] % 16 == 0 &&
         k.get_element_type() == ov::element::f16 && v.get_element_type() == ov::element::f16) {
         auto query = std::make_shared<ov::op::v1::Reshape>(q,
             ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {0, num_heads, -1, head_size}), true);
-        auto sparse = translate_qsa_attention(query, k, v, mask, scale_node, max_selected, q_shape[0] == 1 && k_shape[0] == 1);
+        const auto kv_capacity = ov::as_type_ptr<ov::op::v0::Constant>(
+            context.get_input("qsa_kv_capacity").get_node_shared_ptr())->cast_vector<int64_t>()[0];
+        auto sparse = translate_qsa_attention(query, k, v, mask, scale_node, kv_capacity, q_shape[0] == 1 && k_shape[0] == 1);
         auto transposed = std::make_shared<ov::op::v1::Transpose>(
             sparse, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
         res = std::make_shared<ov::op::v0::Convert>(transposed, ov::element::f32);

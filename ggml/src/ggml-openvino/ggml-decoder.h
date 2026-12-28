@@ -41,6 +41,8 @@ struct ModelParams {
     bool is_dynamic_vision = false;
     // the graph writes a transposed V cache (`-fa off`: one value element per row, tokens along the row)
     bool v_trans = false;
+    // SparseSDPA needs a fixed row-list pitch. The KV allocation bounds the number of live rows.
+    int64_t qsa_kv_capacity = 0;
     // the graph has FLASH_ATTN_EXT with logit soft-capping (gemma-2)
     bool softcap_attn = false;
     std::vector<int> swa_layers;
@@ -72,7 +74,7 @@ struct ModelParams {
     // swa_layers: the masks and KV write indices of these layers are separate graph inputs
     bool can_reuse_dynamically(const ModelParams & other) const {
         return same_rope_params(other) && n_rs_slots == other.n_rs_slots && has_rs_rollback == other.has_rs_rollback &&
-               swa_layers == other.swa_layers;
+               swa_layers == other.swa_layers && qsa_kv_capacity == other.qsa_kv_capacity;
     }
 
     bool can_reuse_statically(const ModelParams & other) const {
@@ -138,6 +140,7 @@ struct ComputeParams {
     std::map<std::string, RsWriteback> rs_writebacks;
     std::map<std::string, int64_t> sampling_rows;
     std::map<std::string, int64_t> gdn_attention_rows;
+    std::map<std::string, int64_t> qsa_top_k;
 
     struct ReplayBatch {
         std::vector<int64_t> row_pairs;
@@ -510,7 +513,6 @@ public:
     static std::pair<ModelParams, ComputeParams> compute_llm_params(ggml_cgraph * cgraph,
                                                                   bool is_static,
                                                                   bool dynamic_vision = false);
-    static std::unordered_map<const ggml_tensor *, int> get_qsa_dynamic_input_dims(const ggml_cgraph * cgraph);
 
     const ModelParams & get_model_params() const { return m_model_params; }
 

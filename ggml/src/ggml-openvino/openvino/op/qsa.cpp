@@ -43,15 +43,11 @@ std::shared_ptr<Constant> axis(int32_t value) {
     return Constant::create(ov::element::i32, {1}, {value});
 }
 
-Output reshape(const Output & input, const std::vector<int64_t> & dims) {
-    return std::make_shared<ov::op::v1::Reshape>(input, Constant::create(ov::element::i64, {dims.size()}, dims), false);
-}
-
-Output dense_mask(const Output & rows, const Output & valid, const Output & n_kv, int32_t n_rows,
+Output dense_mask(const Output & rows, const Output & valid, const Output & n_kv, const Output & n_rows,
                   const ov::element::Type & type) {
     auto shape = std::make_shared<ov::op::v3::ShapeOf>(rows, ov::element::i32);
     auto tokens = std::make_shared<ov::op::v8::Gather>(shape, axis(0), scalar(0));
-    auto end = std::make_shared<ov::op::v1::Add>(n_kv, scalar(n_rows));
+    auto end = std::make_shared<ov::op::v1::Add>(n_kv, n_rows);
     auto extended = std::make_shared<ov::op::v0::Concat>(
         ov::OutputVector{tokens, std::make_shared<ov::op::v0::Unsqueeze>(end, axis(0))}, 0);
     auto masked = type == ov::element::f16 ? Constant::create(type, {}, {ov::float16(negative_infinity)}) :
@@ -82,47 +78,32 @@ OutputVector translate_qsa_top_k_mask(const NodeContext & context) {
     const auto keep = process_view_input_new(context, 0);
     const auto n_kv = std::make_shared<ov::op::v8::Gather>(
         std::make_shared<ov::op::v3::ShapeOf>(keep, ov::element::i32), scalar(3), scalar(0));
-    const auto n_picks = context.get_input_shape(1)[3].get_length();
-    const auto block_shape = context.get_input_shape(3);
-    const auto n_pools = block_shape[2].get_length();
-    const auto block_size = block_shape[3].get_length();
-    const auto n_tail = context.get_input_shape(4)[3].get_length();
-    const auto n_rows = static_cast<int32_t>(n_picks * block_size + n_tail);
     const auto leading_axes = Constant::create(ov::element::i64, {2}, {0, 1});
     const auto matrix = [&leading_axes](const Output & input) {
         return std::make_shared<ov::op::v0::Squeeze>(input, leading_axes);
     };
     auto blocks = matrix(process_view_input_new(context, 3));
-    auto score = process_view_input_new(context, 2);
-
-    Output picked_rows;
-    Output picked_scores;
-    auto score_add = ov::as_type_ptr<ov::op::v1::Add>(score.get_node_shared_ptr());
-    if (n_picks == n_pools && score_add) {
-        // The budget keeps every visible pool. Use the indexer's visibility mask without scoring the query.
-        picked_rows = blocks;
-        picked_scores = matrix(score_add->input_value(1));
-    } else {
-        auto picks = matrix(process_view_input_new(context, 1));
-        picked_rows = std::make_shared<ov::op::v8::Gather>(blocks, picks, scalar(0));
-        picked_scores = std::make_shared<ov::op::v6::GatherElements>(matrix(score), picks, 1);
-    }
+    auto score = matrix(process_view_input_new(context, 2));
+    auto picks = matrix(process_view_input_new(context, 1));
+    auto picked_rows = std::make_shared<ov::op::v8::Gather>(blocks, picks, scalar(0));
+    auto picked_scores = std::make_shared<ov::op::v6::GatherElements>(score, picks, 1);
     auto visible = std::make_shared<ov::op::v1::Greater>(picked_scores,
-        Constant::create(picked_scores.get_element_type(), {}, {negative_infinity}));
+        Constant::create(picked_scores->get_element_type(), {}, {negative_infinity}));
     auto visible_rows = std::make_shared<ov::op::v0::Unsqueeze>(visible, axis(-1));
     auto selected = std::make_shared<ov::op::v1::Select>(visible_rows, picked_rows, scalar(-1));
-    ov::OutputVector parts{reshape(selected, {-1, n_picks * block_size})};
-    if (n_tail != 0) {
-        parts.push_back(matrix(process_view_input_new(context, 4)));
-    }
-    Output rows = parts.size() == 1 ? parts.front() : Output{std::make_shared<ov::op::v0::Concat>(parts, 1)};
+    auto flat = std::make_shared<ov::op::v1::Reshape>(
+        selected, Constant::create(ov::element::i64, {2}, {0, -1}), true);
+    auto rows = std::make_shared<ov::op::v0::Concat>(
+        ov::OutputVector{flat, matrix(process_view_input_new(context, 4))}, 1);
+    const auto n_rows = std::make_shared<ov::op::v8::Gather>(
+        std::make_shared<ov::op::v3::ShapeOf>(rows, ov::element::i32), scalar(1), scalar(0));
     auto valid = std::make_shared<ov::op::v1::LogicalAnd>(
         std::make_shared<ov::op::v1::GreaterEqual>(rows, scalar(0)),
         std::make_shared<ov::op::v1::Less>(rows, n_kv));
 
     // SparseSDPA merges ascending row lists for tiled prefill. Sort only the candidates, with padding after the valid prefix.
     auto candidates = std::make_shared<ov::op::v1::Select>(valid, rows, scalar(std::numeric_limits<int32_t>::max()));
-    auto sorted = std::make_shared<ov::op::v11::TopK>(candidates, scalar(n_rows), -1,
+    auto sorted = std::make_shared<ov::op::v11::TopK>(candidates, n_rows, -1,
         ov::op::TopKMode::MIN, ov::op::TopKSortType::SORT_VALUES, ov::element::i32);
     auto count = std::make_shared<ov::op::v1::ReduceSum>(
         std::make_shared<ov::op::v0::Convert>(valid, ov::element::i32), axis(-1), false);

@@ -54,6 +54,15 @@ OutputVector translate_argsort(const NodeContext & context) {
 OutputVector translate_top_k(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
     auto input = process_view_input_new(context, 0);
+    const auto qsa_top_k = "qsa_top_k_" + context.get_name();
+    if (context.has_input(qsa_top_k)) {
+        auto k = std::make_shared<ov::op::v0::Squeeze>(
+            context.get_input(qsa_top_k), ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+        auto topk = std::make_shared<ov::op::v11::TopK>(
+            input, k, -1, ov::op::TopKMode::MAX, ov::op::TopKSortType::NONE, ov::element::i32);
+        return rename_outputs_with_suffix({topk->output(1)}, context.get_name());
+    }
+
     const int64_t k = context.get_output_shape()[3].get_length();
     const auto shape = input.get_partial_shape();
     if (ggml_openvino_is_gpu() && shape.rank() == 4 && shape[3].is_static() &&
