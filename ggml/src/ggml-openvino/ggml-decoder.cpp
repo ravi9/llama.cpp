@@ -1043,6 +1043,14 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         break;
     }
+    case GGML_OP_CONT: {
+        const auto * src = node->src[0];
+        if (!m_is_static && src->op == GGML_OP_TRANSPOSE && is_same_shape(node, src) &&
+            src->src[0]->op == GGML_OP_RESHAPE && src->src[0]->src[0]->op == GGML_OP_CONV_2D_DW) {
+            return 1;
+        }
+        break;
+    }
     case GGML_OP_PERMUTE: {
         if (node->src[0]->op != GGML_OP_VIEW) {
             op_case = 1;
@@ -1570,6 +1578,80 @@ bool GgmlOvDecoder::is_dynamic_vision_graph(const ggml_cgraph * cgraph) {
     return true;
 }
 
+// Dense SparseAttention infers the query positions from the end of each KV stream.
+static int64_t qsa_block4_end(const ggml_tensor * selection, const ggml_tensor * indices, int64_t capacity,
+                              int64_t first_stream, int64_t streams) {
+    const auto * pools = selection->src[3];
+    const auto * tail = selection->src[4];
+    const auto * mask = selection->src[2]->src[3];
+    const auto * keep = selection->src[0];
+    const auto host = [](const ggml_tensor * t) {
+        return t && t->data && t->buffer && ggml_backend_buffer_is_host(t->buffer) && ggml_is_contiguous(t);
+    };
+    if (capacity <= 0 || streams <= 0 || !host(indices) || !host(pools) || !host(tail) || !host(mask) ||
+        indices->type != GGML_TYPE_I64 || pools->type != GGML_TYPE_I32 || tail->type != GGML_TYPE_I32 ||
+        mask->type != GGML_TYPE_F16 || pools->ne[0] != 4 || tail->ne[0] != 3) {
+        return 0;
+    }
+    const int64_t tokens = tail->ne[1];
+    const int64_t width = keep->ne[0];
+    const int64_t count = pools->ne[1];
+    if (tokens < streams || tokens % streams != 0 || indices->ne[0] != tokens ||
+        mask->ne[0] != count || mask->ne[1] != tokens) {
+        return 0;
+    }
+    const auto * rows = static_cast<const int64_t *>(indices->data);
+    const auto * tails = static_cast<const int32_t *>(tail->data);
+    const int64_t first = rows[0] - first_stream * capacity;
+    const int64_t tokens_per_stream = tokens / streams;
+    const int64_t end = first + tokens_per_stream;
+    if (first < 0 || end > width) {
+        return 0;
+    }
+    for (int64_t i = 0; i < tokens; ++i) {
+        const int64_t stream = first_stream + i / tokens_per_stream;
+        const int64_t pos = first + i % tokens_per_stream;
+        if (rows[i] != stream * capacity + pos) {
+            return 0;
+        }
+        // GGML lists the incomplete block in reverse position order.
+        const int64_t remainder = (pos + 1) % 4;
+        for (int64_t j = 0; j < 3; ++j) {
+            if (tails[3 * i + j] != (j < remainder ? pos - j : width)) {
+                return 0;
+            }
+        }
+    }
+
+    const auto * blocks = static_cast<const int32_t *>(pools->data);
+    std::vector<std::pair<int32_t, int64_t>> later_pools;
+    for (int64_t i = 0; i < count; ++i) {
+        const int32_t * block = blocks + 4 * i;
+        if (std::all_of(block, block + 4, [width](int32_t row) { return row == width; })) {
+            continue;
+        }
+        if (block[0] < 0 || block[0] % 4 != 0 || block[3] >= end ||
+            block[1] != block[0] + 1 || block[2] != block[0] + 2 || block[3] != block[0] + 3) {
+            return 0;
+        }
+        if (block[3] > first) {
+            later_pools.emplace_back(block[3], i);
+        }
+    }
+    std::sort(later_pools.begin(), later_pools.end());
+    const auto * visibility = static_cast<const ggml_fp16_t *>(mask->data);
+    const auto invisible = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+    for (int64_t i = 0; i < tokens; ++i) {
+        const int64_t pos = first + i % tokens_per_stream;
+        for (auto it = later_pools.rbegin(); it != later_pools.rend() && it->first > pos; ++it) {
+            if (visibility[i * count + it->second] != invisible) {
+                return 0;
+            }
+        }
+    }
+    return end;
+}
+
 std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgraph * cgraph,
                                                                       bool is_static,
                                                                       bool dynamic_vision) {
@@ -1811,6 +1893,10 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
     }
 
     bool rope_seen = false;
+    const bool dynamic_gpu = !is_static && ggml_openvino_is_gpu();
+    const ggml_tensor * qsa_selection = nullptr;
+    const ggml_tensor * qsa_write_rows = nullptr;
+    bool qsa_shared_plan = true;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         // `-fa off` stores the V cache transposed: SET_ROWS writes it through a [1, n] reshape, one element per row
@@ -1822,6 +1908,21 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             float logit_softcap = 0.0f;
             memcpy(&logit_softcap, (const float *) node->op_params + 2, sizeof(float));
             model_params.softcap_attn = model_params.softcap_attn || logit_softcap != 0.0f;
+        }
+        if (dynamic_gpu && node->op == GGML_OP_SET_ROWS &&
+            std::strcmp(node->src[1]->name, "attn_inp_k_idxs") == 0) {
+            const auto * dst = node->src[2]->view_src ? node->src[2]->view_src : node->src[2];
+            if (std::strncmp(dst->name, "cache_k_l", 9) == 0) {
+                qsa_shared_plan &= qsa_write_rows == nullptr || qsa_write_rows == node->src[1];
+                qsa_write_rows = node->src[1];
+            }
+        }
+        if (dynamic_gpu && node->op == GGML_OP_TOP_K_MASK &&
+            std::strncmp(node->name, "indexer_sel-", 12) == 0 && node->src[2]->op == GGML_OP_LIGHTNING_INDEXER) {
+            qsa_shared_plan &= qsa_selection == nullptr ||
+                               (qsa_selection->src[3] == node->src[3] && qsa_selection->src[4] == node->src[4] &&
+                                qsa_selection->src[2]->src[3] == node->src[2]->src[3]);
+            qsa_selection = node;
         }
         const int attention_pattern_case = get_attention_pattern_case(node);
         if (attention_pattern_case != -1) {
@@ -2140,6 +2241,10 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
         compute_params.attention_size = ggml_openvino_gpu_kv_window(compute_params.attention_size,
                                                                     model_params.ctx_per_seq, compute_params.input_len);
     }
+    if (model_params.n_seq > 1 && qsa_selection && qsa_shared_plan) {
+        compute_params.qsa_block4_end = qsa_block4_end(qsa_selection, qsa_write_rows, model_params.ctx_per_seq,
+                                                      compute_params.seq_active_start, compute_params.n_seq_active);
+    }
     model_params.ctx = model_params.ctx_per_seq * model_params.n_seq;
     return {model_params, compute_params};
 }
@@ -2422,6 +2527,9 @@ void GgmlOvDecoder::add_extra_inputs() {
                                                    false, {}, -1};
         if (m_model_params.n_seq > 1) {
             m_model_extra_inputs["qsa_split_kv"] = {ov::element::i64, ov::Shape{1}, m_model_params.n_seq, false, {}, -1};
+            if (ggml_openvino_is_gpu()) {
+                create_1d_input("qsa_block4_end", m_compute_params.qsa_block4_end);
+            }
         }
     }
     for (const auto & [name, picks] : m_compute_params.qsa_top_k) {
@@ -4075,6 +4183,14 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             break;
         }
         case GGML_OP_RESHAPE: {
+            const auto * src = node->src[0];
+            if (!m_is_static && src->op == GGML_OP_FLASH_ATTN_EXT &&
+                node->ne[0] == src->ne[0] * src->ne[1] && node->ne[1] == src->ne[2] * src->ne[3] &&
+                node->ne[2] == 1 && node->ne[3] == 1) {
+                // The flattened attention result merges query tokens and streams.
+                m_node_dynamic_dims[node] = 1;
+                break;
+            }
             if (is_same_shape(node->src[0], node)) {
                 m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
                 break;

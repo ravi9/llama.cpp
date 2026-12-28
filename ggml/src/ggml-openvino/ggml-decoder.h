@@ -117,6 +117,7 @@ struct ComputeParams {
     int input_len = -1;
     int token_len_per_seq = -1;
     int output_len = 1;
+    int64_t qsa_block4_end = 0;
 
     int cache_rs_reset_idx = -1;
     int cache_rs_reset_len = -1;
