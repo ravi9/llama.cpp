@@ -30,7 +30,29 @@ OutputVector translate_view(const NodeContext & context) {
         return {ov::Output<ov::Node>()};
     }
 
-    if (context.get_op_case() == 5) {
+    const int op_case = context.get_op_case();
+    if (op_case == 10 || op_case == 11) {
+        const auto shape = context.get_output_shape();
+        const bool split_heads = op_case == 11;
+        const auto begin = context.get_output_op_offset() / context.get_output_type().size();
+        const auto head_width = shape[3].get_length();
+        const auto heads = split_heads ? shape[2].get_length() : 1;
+        const auto width = heads * head_width;
+        const auto vector = [](int64_t value) {
+            return ov::op::v0::Constant::create(ov::element::i64, {1}, {value});
+        };
+        auto slice = std::make_shared<ov::op::v8::Slice>(
+            context.get_input(0), vector(begin), vector(begin + width), vector(1), vector(3));
+        const auto sequences = context.get_input("s_copy_active_slot_len");
+        const ov::OutputVector dims = split_heads ?
+            ov::OutputVector{sequences, vector(-1), vector(heads), vector(head_width)} :
+            ov::OutputVector{vector(1), sequences, vector(-1), vector(width)};
+        auto target = std::make_shared<ov::op::v0::Concat>(dims, 0);
+        auto view = std::make_shared<ov::op::v1::Reshape>(slice, target, false);
+        return rename_outputs_with_suffix({view}, context.get_name());
+    }
+
+    if (op_case == 5) {
         const auto shape = context.get_output_shape();
         // Keep the output gate grouped like GDN: [active sequences, tokens per sequence, heads, width].
         auto target = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{

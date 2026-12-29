@@ -101,6 +101,28 @@ OutputVector translate_reshape(const NodeContext & context) {
         // batch can have no output rows, so the size checks of the other cases cannot place the dim.
         shape = {1, 1, 1, -1};
         break;
+    case 12:
+        if (!context.has_input("qsa_split_kv")) {
+            return {input};
+        }
+        new_shape_node = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            context.get_input("n_seq_active"),
+            ov::op::v0::Constant::create(ov::element::i64, {2}, {1, -1}),
+            get_dimensions(input.get_node_shared_ptr(), {3})}, 0);
+        break;
+    case 13:
+        // [N, C, 1, T] -> [1, N, C, T]
+        new_shape_node = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+            get_dimensions(input.get_node_shared_ptr(), {0, 1, 3})}, 0);
+        break;
+    case 14:
+        // [1, N, C, T] -> [N, C, 1, T]
+        new_shape_node = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            get_dimensions(input.get_node_shared_ptr(), {1, 2}),
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+            get_dimensions(input.get_node_shared_ptr(), {3})}, 0);
+        break;
     default:
         FRONT_END_OP_CONVERSION_CHECK(false, "Unsupported RESHAPE case: ", op_case);
     }

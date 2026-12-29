@@ -75,13 +75,18 @@ struct graph_key {
         for (int i = 0; i < n_leaves; ++i) {
             add_bytes(names_hash, cgraph->leafs[i]->name);
         }
+        bool has_inp_pos = false;
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
             add_bytes(names_hash, node->name);
             add_bytes(params_hash, {reinterpret_cast<const char *>(node->op_params),
                                     ggml_openvino_n_constant_op_params(node) * sizeof(node->op_params[0])});
             if (!is_static && node->op == GGML_OP_ROPE) {
-                n_tokens = node->src[1]->ne[0] / GgmlOvDecoder::get_inp_pos_n_planes(node);
+                const bool is_inp_pos = std::strcmp(node->src[1]->name, "inp_pos") == 0;
+                if (is_inp_pos || !has_inp_pos) {
+                    n_tokens = node->src[1]->ne[0] / GgmlOvDecoder::get_inp_pos_n_planes(node);
+                    has_inp_pos = is_inp_pos;
+                }
             }
             if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
                 // Node precision guards are part of the compiled graph, including in the dynamic disk cache.

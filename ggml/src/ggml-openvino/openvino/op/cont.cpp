@@ -19,6 +19,11 @@ OutputVector translate_cont(const NodeContext & context) {
     auto dst_shape = context.get_output_shape().to_shape();
     auto input = process_view_input_new(context, 0);
 
+    if (context.get_op_case() == 1) {
+        // The depthwise convolution already has the runtime token and sequence axes.
+        return {input};
+    }
+
     if (context.has_input("vision_shape_" + context.get_name())) {
         // CONT without a layout change already has its runtime shape. Return the input unchanged and do not rename it:
         // the input can be a model Parameter, whose name binds it to its ggml tensor.

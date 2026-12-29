@@ -29,7 +29,9 @@ OutputVector translate_fill(const NodeContext & context) {
 
     // the shape of the input, which keeps its dynamic token dim
     auto target_shape = std::make_shared<ov::op::v3::ShapeOf>(process_view_input_new(context, 0), ov::element::i64);
-    auto val = ov::op::v0::Constant::create(context.get_output_type(), {}, {c});
+    const auto type = context.get_output_type();
+    auto val = type == ov::element::f16 ? ov::op::v0::Constant::create(type, {}, {ov::float16(c)}) :
+                                         ov::op::v0::Constant::create(type, {}, {c});
     ov::Output<ov::Node> res = std::make_shared<ov::op::v3::Broadcast>(val, target_shape);
 
     // In place on a contiguous part of a larger buffer: the result stands for the whole buffer (the in-place
