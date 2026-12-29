@@ -20,7 +20,7 @@ constexpr int64_t QKV_KEY_SPLITS = 4;
 // Attention on a q8_0 / q4_0 KV cache in the ggml block layout, for decode and batches. OpenVINO has no kernel for this
 // op: the GPU plugin runs the OpenCL kernel that the GGML_OPENVINO_CUSTOM_KERNELS XML file names for the type
 // "CustomQKVAttention" (openvino/kernels/custom_kernels.xml). Inputs:
-//   0 q      [1, R, Hq, D] f16: the query rows, padded to R (1 for decode, else a multiple of 128)
+//   0 q      [1, R, Hq, D] f16: the query rows, padded to R (1 for decode, else a multiple of 512)
 //   1 k, 2 v the whole cache [1, ctx, Hkv, row bytes] i8
 //   3 mask   [1, 1, R, ctx] f16, read only below n_rows and n_kv
 //   4 n_kv   [1] i64, the attended rows

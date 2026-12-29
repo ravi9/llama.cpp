@@ -7,6 +7,8 @@ GGML_OPENVINO_CUSTOM_KERNELS=ggml/src/ggml-openvino/openvino/kernels/custom_kern
 ./build/bin/llama-completion -m model.gguf -fa on -ctk q8_0 -ctv q8_0 -p "..."
 ```
 
+The release packages and the Docker image do not have these files: take this directory from the source tree of the same version.
+
 The XML file names each kernel's source, its `#define`s and its work sizes. The GPU plugin reads it through the `CONFIG_FILE` property and compiles a kernel for each shape of its op. A translator uses a custom op only when the file has its kernel (`ggml_openvino_has_custom_kernel()`), so without the variable, or on other devices, nothing changes.
 
 ## Attention on a q8_0 / q4_0 KV cache

@@ -1,7 +1,7 @@
 // Attention on a ggml q8_0 / q4_0 KV cache in llama.cpp's layout, for the custom GPU op CustomQKVAttention
 // (openvino/op/custom_qkv_attention.hpp): decode and batches in one op.
 // K/V are the whole cache, the attended key count and the query row count are inputs, and the query rows are padded to
-// R (1 for decode, else a multiple of 128), so the kernel's shapes change only with R.
+// R (1 for decode, else a multiple of 512), so the kernel's shapes change only with R.
 //
 // q      INPUT0  [1, R, Hq, D]   half: the query rows (B * S of the graph), padded to R
 // k, v   INPUT1, INPUT2 [1, ctx, Hkv, row bytes]  char: each row is D / 32 ggml blocks
@@ -273,7 +273,8 @@ inline void batch_tile(const __global INPUT0_TYPE * q, const __global char * kc,
         }
 
         for (uint kb = k_begin; kb < k_end; kb += NB) {
-            // dequantize the block's K and V rows into local memory: subgroup sg takes rows sg, sg + 8, ...
+            // dequantize the block's K and V rows into local memory: subgroup sg takes K row sg, and with sg < NB / 2 also
+            // the V rows 2 sg and 2 sg + 1
             barrier(CLK_LOCAL_MEM_FENCE);
             for (uint i = sg; i < NB + NB / 2; i += BAT_SG) {
                 if (i < NB) {

@@ -414,11 +414,10 @@ std::string ggml_openvino_model_cache_dir() {
     const char * gpu_config = ggml_openvino_getenv_str("GGML_OPENVINO_GPU_CONFIG", "");
     if (ggml_openvino_is_gpu() &&
         (ggml_openvino_getenv_str("GGML_OPENVINO_CUSTOM_KERNELS") || strstr(gpu_config, "CONFIG_FILE") != nullptr)) {
-        static bool warned = false;
-        if (!warned) {
+        static std::once_flag logged;
+        std::call_once(logged, [] {
             GGML_LOG_WARN("ggml-openvino: GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR is ignored with custom GPU kernels\n");
-            warned = true;
-        }
+        });
         return std::string();
     }
     // The NPU path calls this function for each graph.
