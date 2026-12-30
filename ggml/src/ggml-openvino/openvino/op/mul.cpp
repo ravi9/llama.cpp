@@ -1,6 +1,7 @@
 #include "../op_table.h"
 #include "../utils.h"
 
+#include <openvino/op/broadcast.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/multiply.hpp>
 #include <openvino/op/reshape.hpp>
@@ -23,7 +24,15 @@ OutputVector translate_mul(const NodeContext & context) {
 
     // The GPU RMS kernel shares one weight vector across rows. Apply weights with the groups flattened.
     const auto weight_shape = context.get_input_shape(1).to_shape();
-    const auto width = static_cast<int64_t>(weight_shape[2] * weight_shape[3]);
+    auto width = static_cast<int64_t>(weight_shape[2] * weight_shape[3]);
+    // one weight per group: repeat it along the row
+    const auto row = static_cast<int64_t>(context.get_input_shape(0).to_shape()[3]);
+    if (weight_shape[3] == 1 && row > 1) {
+        const auto groups = static_cast<int64_t>(weight_shape[2]);
+        auto full = ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {1, 1, groups, row});
+        weight = std::make_shared<ov::op::v3::Broadcast>(weight, full);
+        width = groups * row;
+    }
     auto norm_shape = ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {1, 1, -1, width});
     auto flat_weight_shape = ov::op::v0::Constant::create<int64_t>(ov::element::i64, {4}, {1, 1, 1, width});
     auto flat_norm = std::make_shared<ov::op::v1::Reshape>(norm, norm_shape, false);

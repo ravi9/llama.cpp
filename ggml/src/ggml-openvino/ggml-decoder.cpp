@@ -1003,9 +1003,12 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
     case GGML_OP_MUL: {
         const auto * norm = node->src[0];
         const auto * weight = node->src[1];
-        if (norm->op == GGML_OP_RMS_NORM && norm->src[0]->op == GGML_OP_RESHAPE &&
-            weight->op == GGML_OP_NONE && weight->ne[0] == norm->ne[0] && weight->ne[1] == norm->ne[1] &&
-            weight->ne[1] > 1 && weight->ne[2] == 1 && weight->ne[3] == 1 && ggml_openvino_is_gpu()) {
+        // a weight per element of the group, or one per group (talkie's Q gain): the GPU fuses it into RMS as a
+        // weight along the row
+        if (norm->op == GGML_OP_RMS_NORM && weight->op == GGML_OP_NONE && weight->ne[1] == norm->ne[1] &&
+            weight->ne[1] > 1 && weight->ne[2] == 1 && weight->ne[3] == 1 && ggml_openvino_is_gpu() &&
+            ((norm->src[0]->op == GGML_OP_RESHAPE && weight->ne[0] == norm->ne[0]) ||
+             (weight->ne[0] == 1 && norm->ne[0] > 1))) {
             return 1;
         }
         break;
