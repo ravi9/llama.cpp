@@ -3,6 +3,7 @@
 #include "ggml-impl.h"
 #include "ggml.h"
 
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -51,6 +52,31 @@ std::optional<ExtraQuantType> ggml_openvino_npu_token_embd_requant_type(const gg
     std::call_once(logged, [&] {
         GGML_LOG_INFO("ggml-openvino: NPU token_embd.weight requant type: %s\n",
                       type == ExtraQuantType::Q4_0_C ? "q4_0_c" : quant.c_str());
+    });
+    return type;
+}
+
+std::optional<ExtraQuantType> ggml_openvino_npu_output_requant_type(const ggml_tensor * tensor) {
+    const char * quant = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_OUTPUT_QUANT");
+    if (quant == nullptr || !ggml_is_quantized(tensor->type)) {
+        return std::nullopt;
+    }
+    ExtraQuantType type;
+    if (strcmp(quant, "f16") == 0) {
+        type = ExtraQuantType::F16;
+    } else if (strcmp(quant, "q8_0_c") == 0) {
+        type = ExtraQuantType::Q8_0_C;
+    } else if (strcmp(quant, "q4_0_128") == 0) {
+        type = tensor->ne[0] % 128 == 0 ? ExtraQuantType::Q4_0_128 : ExtraQuantType::Q4_0_C;
+    } else if (strcmp(quant, "q4_0_c") == 0) {
+        type = ExtraQuantType::Q4_0_C;
+    } else {
+        GGML_ABORT("Unknown GGML_OPENVINO_NPU_OUTPUT_QUANT: %s", quant);
+    }
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        GGML_LOG_INFO("ggml-openvino: NPU output.weight (%s) requant type: %s\n", ggml_type_name(tensor->type),
+                      type == ExtraQuantType::Q4_0_C ? "q4_0_c" : quant);
     });
     return type;
 }

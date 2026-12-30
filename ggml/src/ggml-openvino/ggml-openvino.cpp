@@ -1193,6 +1193,7 @@ static void ggml_backend_openvino_buffer_free_buffer(ggml_backend_buffer_t buffe
         std::lock_guard<std::mutex> lock(g_layers_mutex);
         g_layers_of_buffer.erase(buffer);
     }
+    ggml_openvino_npu_rescore_drop_buffer(buffer);
     delete ctx;
 }
 
@@ -1696,6 +1697,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
     bool is_supported_weight_shape = is_2d || (tensor->ne[3] == 1 && ggml_is_quantized(tensor->type));
 
     if (is_weight_buffer && is_full_tensor_set && is_supported_weight_shape) {
+        ggml_openvino_npu_rescore_keep_weight(buffer, tensor, data);
         if (ggml_openvino_npu_weightless_cache_enabled()) {
             // Keep raw bytes for cache fingerprint validation and compile fallback; the imported
             // blob supplies the runtime weights, so eager requant is unnecessary.

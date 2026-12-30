@@ -162,6 +162,32 @@ bool ggml_openvino_npu_moe_device_routed_enabled();
 // the static decode graph skips the one-slot recurrent state copy and reset (opt-in)
 bool ggml_openvino_npu_decode_lean_state_enabled();
 bool ggml_openvino_npu_decode_unfold_enabled();
+// GGML_OPENVINO_NPU_OUTPUT_RESCORE=<k>: after each static infer, recompute the k largest logits of each output row on
+// the host from the file's output.weight. On (k = 64) by default with a 4-bit GGML_OPENVINO_NPU_OUTPUT_QUANT, 0 turns it
+// off; ignored with any other LM head layout.
+int ggml_openvino_npu_output_rescore_k();
+struct ggml_backend_buffer;
+struct ggml_openvino_rescore_weight {
+    const uint8_t * data = nullptr;  // the GGUF bytes of output.weight, locked in RAM when possible
+    size_t size = 0;
+    ggml_type type = GGML_TYPE_F32;
+    int64_t n_embd = 0;
+    int64_t n_vocab = 0;
+    size_t ws_grow = 0;  // working set growth to undo on free (Windows)
+
+    ggml_openvino_rescore_weight() = default;
+    ggml_openvino_rescore_weight(const ggml_openvino_rescore_weight &) = delete;
+    ggml_openvino_rescore_weight & operator=(const ggml_openvino_rescore_weight &) = delete;
+    ~ggml_openvino_rescore_weight();
+};
+// Keeps the host copy when the tensor is output.weight with a 4-bit LM head and the rescore is on (called from
+// set_tensor). The copy lives until its buffer is freed.
+void ggml_openvino_npu_rescore_keep_weight(const ggml_backend_buffer * buffer,
+                                           const ggml_tensor * tensor,
+                                           const void * data);
+void ggml_openvino_npu_rescore_drop_buffer(const ggml_backend_buffer * buffer);
+// The host copy of this weight tensor, nullptr when none is kept.
+std::shared_ptr<const ggml_openvino_rescore_weight> ggml_openvino_npu_rescore_weight(const ggml_tensor * tensor);
 // Static path (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): prefill only the KV-writing part of the model
 // and compute the logits with one decode step. Pays off for models whose tail layers share earlier layers' KV
 // (Gemma 3n/4 E-series), where it skips those layers for prompt tokens. On by default (it only applies to graphs

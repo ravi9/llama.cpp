@@ -26,7 +26,9 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <openvino/core/any.hpp>
@@ -3496,6 +3498,14 @@ static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefi
     base_extra = base_extra * 131 + (weightless_bank ? 3u : 0u);
     base_extra = ggml_openvino_model_cache_mix_string(base_extra,
                                                       ggml_openvino_getenv_str("GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT"));
+    // mixed in only when set, so the keys of existing caches stay the same
+    if (const char * output_quant = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_OUTPUT_QUANT")) {
+        base_extra = ggml_openvino_model_cache_mix_string(base_extra, output_quant);
+    }
+    // result_norm becomes a model output
+    if (ggml_openvino_npu_output_rescore_k() > 0) {
+        base_extra = ggml_openvino_model_cache_mix_string(base_extra, "output_rescore");
+    }
     // KV slice window base; the default base (1024) keeps the fingerprint of the former on/off flag.
     const int kv_slice_base = ggml_openvino_kv_slice_base();
     base_extra = base_extra * 131 + static_cast<uint64_t>(kv_slice_base == 1024 ? 1 : kv_slice_base);
@@ -3888,6 +3898,100 @@ static bool cgraph_has_gated_delta_net(const ggml_cgraph * cgraph) {
         }
     }
     return false;
+}
+
+// GGML_OPENVINO_NPU_OUTPUT_RESCORE: replace the k largest logits of each output row by the dot product of the hidden
+// state (result_norm) with the rows of the file's output.weight. The NPU LM head (a 4-bit layout) only selects them.
+static void rescore_output_logits(const std::map<std::string, ggml_tensor *> & model_outputs) {
+    const ggml_tensor * logits = nullptr;
+    const ggml_tensor * hidden = nullptr;
+    for (const auto & [name, tensor] : model_outputs) {
+        if (strcmp(tensor->name, "result_output") == 0) {
+            logits = tensor;
+        } else if (strcmp(tensor->name, "result_norm") == 0) {
+            hidden = tensor;
+        }
+    }
+    if (logits == nullptr || hidden == nullptr) {
+        return;
+    }
+    // the copy of this model's LM head; holding it keeps it alive if its buffer is freed meanwhile
+    const auto w = logits->op == GGML_OP_MUL_MAT ? ggml_openvino_npu_rescore_weight(logits->src[0]) : nullptr;
+    if (w == nullptr) {
+        static std::once_flag warned_no_weight;
+        std::call_once(warned_no_weight, [] {
+            GGML_LOG_WARN("ggml-openvino: output rescore skipped: no host copy of output.weight was kept\n");
+        });
+        return;
+    }
+    const int64_t n_rows = ggml_nrows(logits);
+    const auto * traits = ggml_get_type_traits(w->type);
+    if (logits->type != GGML_TYPE_F32 || hidden->type != GGML_TYPE_F32 || logits->ne[0] != w->n_vocab ||
+        hidden->ne[0] != w->n_embd || ggml_nrows(hidden) != n_rows || !ggml_is_contiguous(logits) ||
+        !ggml_is_contiguous(hidden) || logits->data == nullptr || hidden->data == nullptr ||
+        (w->type != GGML_TYPE_F32 && traits->to_float == nullptr)) {
+        static std::once_flag warned;
+        std::call_once(warned, [&] {
+            GGML_LOG_WARN("ggml-openvino: output rescore skipped: logits %s [%lld, %lld], result_norm %s [%lld, %lld]\n",
+                          ggml_type_name(logits->type), (long long) logits->ne[0], (long long) n_rows,
+                          ggml_type_name(hidden->type), (long long) hidden->ne[0], (long long) ggml_nrows(hidden));
+        });
+        return;
+    }
+    const size_t k = std::min<size_t>(ggml_openvino_npu_output_rescore_k(), w->n_vocab);
+    const size_t row_bytes = ggml_row_size(w->type, w->n_embd);
+    std::vector<float> wrow(w->n_embd);
+    // the logits may sit in NPU-shared host memory, slow for scattered CPU reads: scan a local copy
+    std::vector<float> local(w->n_vocab);
+    std::vector<std::pair<float, int64_t>> top;
+    top.reserve(k + 1);
+    auto greater = [](const std::pair<float, int64_t> & a, const std::pair<float, int64_t> & b) {
+        return a.first > b.first;
+    };
+    int64_t t_copy = 0;
+    int64_t t_scan = 0;
+    int64_t t_dot = 0;
+    for (int64_t r = 0; r < n_rows; r++) {
+        auto * lrow = reinterpret_cast<float *>(static_cast<char *>(logits->data) + r * logits->nb[1]);
+        const auto * hrow = reinterpret_cast<const float *>(static_cast<const char *>(hidden->data) + r * hidden->nb[1]);
+        const int64_t t0 = ggml_time_us();
+        std::memcpy(local.data(), lrow, w->n_vocab * sizeof(float));
+        const int64_t t1 = ggml_time_us();
+        // min-heap of the k largest logits
+        top.clear();
+        for (int64_t v = 0; v < w->n_vocab; v++) {
+            if (top.size() < k) {
+                top.emplace_back(local[v], v);
+                std::push_heap(top.begin(), top.end(), greater);
+            } else if (local[v] > top.front().first) {
+                std::pop_heap(top.begin(), top.end(), greater);
+                top.back() = {local[v], v};
+                std::push_heap(top.begin(), top.end(), greater);
+            }
+        }
+        const int64_t t2 = ggml_time_us();
+        for (const auto & [value, v] : top) {
+            const uint8_t * src = w->data + v * row_bytes;
+            const float * wv = reinterpret_cast<const float *>(src);
+            if (w->type != GGML_TYPE_F32) {
+                traits->to_float(src, wrow.data(), w->n_embd);
+                wv = wrow.data();
+            }
+            double sum = 0.0;
+            for (int64_t i = 0; i < w->n_embd; i++) {
+                sum += (double) wv[i] * hrow[i];
+            }
+            lrow[v] = (float) sum;
+        }
+        const int64_t t3 = ggml_time_us();
+        t_copy += t1 - t0;
+        t_scan += t2 - t1;
+        t_dot += t3 - t2;
+    }
+    if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
+        fprintf(stderr, "GGML OpenVINO profiling: output rescore: rows=%lld k=%zu copy=%.3f scan=%.3f dot=%.3f ms\n",
+                (long long) n_rows, k, t_copy / 1000.0, t_scan / 1000.0, t_dot / 1000.0);
+    }
 }
 
 enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
@@ -4592,6 +4696,10 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     }
 
     ggml_decoder->mark_flat_kv_transposed_writes();
+
+    if (ggml_openvino_npu_output_rescore_k() > 0) {
+        rescore_output_logits(ggml_decoder->get_model_outputs());
+    }
 
     if (kv_grew) {
         GGML_LOG_INFO("ggml-openvino: on-demand KV storage moved to cover a %zu-row window\n", kv_rows);
