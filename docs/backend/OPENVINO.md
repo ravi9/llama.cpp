@@ -413,7 +413,7 @@ Debug output, switches that turn a default optimization off, experimental option
   - **Workaround:** run without `--spec-type`.
 - Phi-4-mini: `--context-shift` stops the process. It is off by default.
 - LoRA adapters in llama-server: the first request with a new adapter scale compiles the model again. The backend keeps the compiled models of the last four scales. On the CPU and the GPU, each one holds its own copy of the weights. On the NPU, an adapter that changes the experts of a MoE model fails (HTTP 500).
-- Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts, but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise.
+- Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts, but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise. On Xe2 or newer GPUs with XMX, [GPU custom kernels](../../ggml/src/ggml-openvino/openvino/kernels/README.md) read the quantized cache without this conversion for some models.
 - `f32` and `bf16` KV cache (`-ctk` / `-ctv`) run on CPU and GPU; `bf16` does not run on the NPU. Prefer `f16` (the default): on the GPU, decode with `f32` or `bf16` is slower, and flash attention computes with `f16` K and V in all cases.
 
 ### GPU

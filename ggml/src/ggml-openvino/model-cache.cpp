@@ -203,6 +203,8 @@ static const char * cache_settings[] = {
     "GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK",
     "GGML_OPENVINO_KV_SCATTER_ELEMENTS",
     "GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN",
+    // Changes the translated graph (custom ops), so a cached model of the other graph must not be used.
+    "GGML_OPENVINO_CUSTOM_KERNELS",
 };
 
 void ggml_openvino_model_cache_init() {
@@ -407,6 +409,17 @@ std::string ggml_openvino_model_cache_dir() {
     if (!dir || strlen(dir) == 0) {
         return std::string();
     }
+    // OpenVINO 2026.5 crashes when it imports a compiled model with custom GPU kernels. The env vars, not the compile
+    // config: this runs before the compile config is built.
+    const char * gpu_config = ggml_openvino_getenv_str("GGML_OPENVINO_GPU_CONFIG", "");
+    if (ggml_openvino_is_gpu() &&
+        (ggml_openvino_getenv_str("GGML_OPENVINO_CUSTOM_KERNELS") || strstr(gpu_config, "CONFIG_FILE") != nullptr)) {
+        static std::once_flag logged;
+        std::call_once(logged, [] {
+            GGML_LOG_WARN("ggml-openvino: GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR is ignored with custom GPU kernels\n");
+        });
+        return std::string();
+    }
     // The NPU path calls this function for each graph.
     static const std::string version = cache_version_name();
     const std::string path = std::string(dir) + "/" + version;
@@ -530,6 +543,9 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         const char * value = ggml_openvino_getenv_str(name, "");
         h = fnv1a(h, value, strlen(value) + 1);
     }
+    // the compiled model holds the custom kernels: hash the files, not only their path
+    const std::string & custom_kernels = ggml_openvino_custom_kernels_text();
+    h = fnv1a(h, custom_kernels.data(), custom_kernels.size());
     h = fnv1a_u64(h, ggml_openvino_gdn_decompose_enabled() ? ggml_openvino_gdn_decompose_chunk() : 0);
     h = fnv1a_u64(h, ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2 ? 1 : 0);
     if (const char * debug_nodes = ggml_openvino_getenv_str("GGML_OPENVINO_DEBUG_NODE")) {
