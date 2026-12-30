@@ -24,13 +24,13 @@ struct ModelWeightViewOp {
     enum class Op {
         RESHAPE,
         PERMUTE,
-        TRANSPOSE,
         VIEW,
     };
 
     std::string dst_name;
     std::string src_name;
     Op op;
+    // Target shape for RESHAPE/VIEW; 4D source shape for PERMUTE when lifting a lower-rank weight Constant.
     Shape shape;
     std::vector<int64_t> perm;
     size_t view_begin = 0;

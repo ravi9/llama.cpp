@@ -741,6 +741,13 @@ static uint64_t ggml_openvino_model_cache_mix_string(uint64_t hash, const char *
     return hash * 131 + 1;
 }
 
+static bool can_bind_remote_output(const GgmlOvDecoder & decoder, const ggml_tensor * tensor) {
+    static const bool disable_remote_outputs = ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS") != 0;
+    // Not for a KV cache of several streams: bound to its own input memory, the GPU result is wrong.
+    const bool multi_stream_kv = GgmlOvDecoder::is_kvcache(tensor, nullptr) && tensor->ne[2] > 1;
+    return !disable_remote_outputs && !decoder.is_static() && !decoder.is_splited_model() && !multi_stream_kv;
+}
+
 ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                                    const std::shared_ptr<ov::InferRequest> & infer_request,
                                    int output_index,
@@ -768,10 +775,7 @@ ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_d
     }
 
     // Reuse the caller-owned full-cache binding when its shape and storage match.
-    // Not for a KV cache of several streams: bound to its own input memory, the GPU result is wrong.
-    const bool multi_stream_kv = GgmlOvDecoder::is_kvcache(ggml_tensor, nullptr) && ggml_tensor->ne[2] > 1;
-    if (!ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS") && !ggml_decoder->is_static() &&
-        !ggml_decoder->is_splited_model() && !multi_stream_kv &&
+    if (can_bind_remote_output(*ggml_decoder, ggml_tensor) &&
         (ggml_openvino_buffer_is_remote(ggml_tensor) || ggml_openvino_buffer_is_usm_host(ggml_tensor))) {
         auto resolved = output_data;
         if (ggml_tensor->extra != nullptr) {
@@ -795,6 +799,7 @@ ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_d
     if (output_data == nullptr) {
         return ov::Tensor(output_type, output_shape);
     }
+    GGML_ASSERT(!ggml_openvino_buffer_is_remote(ggml_tensor));
     ov::Tensor output_tensor(output_type, output_shape, output_data);
     return output_tensor;
 }
@@ -939,29 +944,36 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
         return make_contiguous_split_input_tensor(ggml_tensor, GgmlOvDecoder::get_shape(ggml_tensor));
     }
 
+    const auto ov_type = GgmlOvDecoder::get_ov_type(ggml_tensor);
     if (ggml_tensor->extra != nullptr && !ggml_decoder->is_splited_model()) {
         auto * extra_base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
         if (extra_base->type == ggml_openvino_extra_base::Type::TENSOR) {
             auto * tensor_extra = static_cast<ggml_openvino_tensor_extra *>(extra_base);
-            const auto expected_shape = GgmlOvDecoder::get_shape(ggml_tensor);
-            const auto expected_type = GgmlOvDecoder::get_ov_type(ggml_tensor);
-            if (tensor_extra->tensor && tensor_extra->tensor->get_element_type() == expected_type &&
-                tensor_extra->tensor->get_shape() == expected_shape && tensor_extra->data == ggml_tensor->data) {
-                if (!ggml_decoder->is_static() && GgmlOvDecoder::is_recurrent_cache(ggml_tensor) &&
-                    ggml_openvino_buffer_is_remote(ggml_tensor)) {
-                    const auto & tensor = *tensor_extra->tensor;
-                    return ggml_decoder->cached_kv_tensor(ggml_tensor, tensor.get_element_type(), tensor.get_shape(),
-                                                          [&] { return tensor; });
+            if (tensor_extra->tensor && tensor_extra->data == ggml_tensor->data &&
+                tensor_extra->tensor->get_element_type() == ov_type) {
+                const auto & cached_shape = tensor_extra->tensor->get_shape();
+                if (cached_shape.size() == GGML_MAX_DIMS &&
+                    cached_shape[0] == static_cast<size_t>(ggml_tensor->ne[3]) &&
+                    cached_shape[1] == static_cast<size_t>(ggml_tensor->ne[2]) &&
+                    cached_shape[2] == static_cast<size_t>(ggml_tensor->ne[1]) &&
+                    cached_shape[3] == static_cast<size_t>(ggml_tensor->ne[0])) {
+                    if (!ggml_decoder->is_static() && GgmlOvDecoder::is_recurrent_cache(ggml_tensor) &&
+                        ggml_openvino_buffer_is_remote(ggml_tensor)) {
+                        const auto & tensor = *tensor_extra->tensor;
+                        return ggml_decoder->cached_kv_tensor(ggml_tensor, tensor.get_element_type(),
+                                                              tensor.get_shape(), [&] { return tensor; });
+                    }
+                    return *tensor_extra->tensor;
                 }
-                return *tensor_extra->tensor;
             }
         }
     }
 
     auto * input_data = ggml_tensor->data;
     ov::Shape input_shape;
-    if (ggml_tensor->op == GGML_OP_VIEW && !ggml_decoder->is_splited_model()) {
+    if (ggml_tensor->op == GGML_OP_VIEW && !ggml_decoder->is_splited_model() && ggml_tensor->view_src != nullptr) {
         // This case is added to make test-backend-ops work
+        input_data = ggml_tensor->view_src->data;
         input_shape = GgmlOvDecoder::get_shape(ggml_tensor->view_src);
     } else {
         input_shape = GgmlOvDecoder::get_shape(ggml_tensor);
@@ -979,17 +991,21 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
                       name.c_str(), ggml_tensor->name, ggml_type_name(ggml_tensor->type),
                       (long) ggml_tensor->ne[0], (long) ggml_tensor->ne[1], (long) ggml_tensor->ne[2],
                       (long) ggml_tensor->ne[3]);
-        return ov::Tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape);
+        return ov::Tensor(ov_type, input_shape);
     }
-    if (ggml_openvino_buffer_is_remote(ggml_tensor) || ggml_openvino_buffer_is_usm_host(ggml_tensor)) {
+    if (ov::shape_size(input_shape) == 0) {
+        return ov::Tensor(ov_type, input_shape);
+    }
+    const bool is_remote = ggml_openvino_buffer_is_remote(ggml_tensor);
+    if (is_remote || ggml_openvino_buffer_is_usm_host(ggml_tensor)) {
         auto remote_context = ggml_openvino_get_remote_context(ggml_decoder->device);
         if (remote_context.has_value()) {
             auto context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
-            return context.create_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape, input_data);
+            return context.create_tensor(ov_type, input_shape, input_data);
         }
+        GGML_ASSERT(!is_remote && "Remote USM input requires a GPU remote context");
     }
-    auto input_tensor = ov::Tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape, input_data);
-    return input_tensor;
+    return ov::Tensor(ov_type, input_shape, input_data);
 }
 
 ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder, const std::string & param_name) {
@@ -2870,6 +2886,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
         };
 
         std::vector<staged_output> staged_outputs;  // copied back after infer()
+        std::vector<std::pair<ggml_tensor *, ov::Tensor>> remote_staged_outputs;
         std::vector<const ggml_tensor *> compact_banks;
         std::vector<std::pair<ggml_tensor *, ov::Tensor>> compact_host_outputs;
         for (size_t i = 0; i < ov_output_names.size(); i++) {
@@ -2929,8 +2946,11 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     }
                 }
                 output_tensor = scratch;
-            } else if (ggml_openvino_buffer_is_usm_host(ggml_tensor)) {
-                // A tensor in GPU host memory that is not bound as a flat-KV virtual slice. The plugin fails when such an output shares memory with an input of the same call, so it gets a tensor of its own and is copied back.
+            } else if (ggml_openvino_buffer_is_usm_host(ggml_tensor) ||
+                       (ggml_openvino_buffer_is_remote(ggml_tensor) &&
+                        !can_bind_remote_output(*ggml_decoder, ggml_tensor))) {
+                // Stage USM-host outputs (aliasing an input fails in the GPU plugin) and remote outputs
+                // that cannot be bound directly (split graphs, multi-stream KV, disabled remote outputs).
                 auto & scratch = ggml_decoder->runtime_output_scratch[ov_output_names[i]];
                 const auto type = GgmlOvDecoder::get_ov_type(ggml_tensor);
                 const auto shape = GgmlOvDecoder::get_shape(ggml_tensor);
@@ -2938,7 +2958,11 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     scratch = ov::Tensor(type, shape);
                 }
                 output_tensor = scratch;
-                staged_outputs.push_back({ggml_tensor->data, scratch.data(), scratch.get_byte_size()});
+                if (ggml_openvino_buffer_is_remote(ggml_tensor)) {
+                    remote_staged_outputs.emplace_back(ggml_tensor, scratch);
+                } else {
+                    staged_outputs.push_back({ggml_tensor->data, scratch.data(), scratch.get_byte_size()});
+                }
             } else {
                 output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
             }
@@ -3045,6 +3069,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
         infer_end_time = ggml_time_us();
         for (const auto & out : staged_outputs) {
             std::memcpy(out.dst, out.src, out.bytes);
+        }
+        for (const auto & [dst_tensor, src_tensor] : remote_staged_outputs) {
+            ggml_backend_tensor_set(dst_tensor, src_tensor.data(), 0, src_tensor.get_byte_size());
         }
         if (stateful_recurrent) {
             const auto * inp_pos = get_inp_pos_tensor(cgraph);

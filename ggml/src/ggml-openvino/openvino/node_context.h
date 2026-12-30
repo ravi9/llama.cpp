@@ -135,19 +135,11 @@ public:
                 return base_it->second;
             }
             if (!base_name.empty()) {
-                auto base_it = m_tensor_map->find(base_name);
-                if (base_it == m_tensor_map->end()) {
-                    throw std::runtime_error("'" + base_name + "' not found in tensor map.");
-                }
-                return base_it->second;
+                return get_input(base_name);
             }
         }
         // Not a VIEW or failed to get base name, use the original logic
-        auto it = m_tensor_map->find(m_input_names[idx]);
-        if (it == m_tensor_map->end()) {
-            throw std::runtime_error("'" + m_input_names[idx] + "' not found in tensor map.");
-        }
-        return it->second;
+        return get_input(m_input_names[idx]);
     }
 
     Output<Node> get_input(const std::string & name) const override {

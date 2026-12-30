@@ -3240,7 +3240,8 @@ void GgmlOvDecoder::compute_model_inputs() {
     m_model_weight_views.clear();
     m_inputs.clear();
     m_kvcache_4d.clear();
-    std::set<std::string> seen_weight_views;
+    std::unordered_map<const ggml_tensor *, std::string> weight_view_names;
+    std::unordered_set<std::string> bound_weight_view_names;
     // remember the KV caches that get_graph_input_shape gave the 4-D layout, so that they are bound with that shape
     auto note_kvcache_4d = [this](const ggml_tensor * input, const ggml_tensor * op, const ov::PartialShape & shape) {
         if (!m_is_stateful && is_kvcache(input, op) && shape.rank().is_static() && shape.rank().get_length() == 4 &&
@@ -3300,16 +3301,38 @@ void GgmlOvDecoder::compute_model_inputs() {
         for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
             ggml_tensor * step = *it;
             ggml_tensor * parent = step->src[0];
-            if (parent == nullptr) {
-                return;
+            const bool is_endpoint = (step == cur);
+            std::string target_name;
+            if (is_endpoint) {
+                target_name = get_tensor_ov_name(m_cgraph, step);
+                if (m_model_weights.find(target_name) != m_model_weights.end()) {
+                    // Truncated raw name collides with a base weight Constant; do not overwrite it.
+                    return;
+                }
             }
-            std::string dst_name = get_tensor_ov_name(m_cgraph, step);
-            if (!seen_weight_views.insert(dst_name).second) {
+            if (auto existing = weight_view_names.find(step); existing != weight_view_names.end()) {
+                if (is_endpoint && existing->second != target_name && bound_weight_view_names.insert(target_name).second) {
+                    ov::frontend::ggml::ModelWeightViewOp alias;
+                    alias.dst_name = std::move(target_name);
+                    alias.src_name = existing->second;
+                    alias.op = ov::frontend::ggml::ModelWeightViewOp::Op::RESHAPE;
+                    m_model_weight_views.push_back(std::move(alias));
+                }
                 continue;
             }
+            std::string dst_name = is_endpoint ?
+                                       target_name :
+                                       "__weight_view_" + std::to_string(weight_view_names.size());
+            if (is_endpoint && !bound_weight_view_names.insert(dst_name).second) {
+                continue;
+            }
+            std::string parent_name = parent == src->view_src ?
+                                          get_tensor_ov_name(m_cgraph, parent) :
+                                          weight_view_names.at(parent);
+            weight_view_names.emplace(step, dst_name);
             ov::frontend::ggml::ModelWeightViewOp op;
             op.dst_name = std::move(dst_name);
-            op.src_name = get_tensor_ov_name(m_cgraph, parent);
+            op.src_name = std::move(parent_name);
             if (step->op == GGML_OP_RESHAPE) {
                 op.op = ov::frontend::ggml::ModelWeightViewOp::Op::RESHAPE;
                 op.shape = get_shape(step);
@@ -3322,7 +3345,7 @@ void GgmlOvDecoder::compute_model_inputs() {
                     op.perm[3 - output_axis] = static_cast<int64_t>(3 - input_axis);
                 }
             } else if (step->op == GGML_OP_TRANSPOSE) {
-                op.op = ov::frontend::ggml::ModelWeightViewOp::Op::TRANSPOSE;
+                op.op = ov::frontend::ggml::ModelWeightViewOp::Op::PERMUTE;
                 op.shape = get_shape(parent);
                 op.perm = {0, 1, 3, 2};
             } else {
@@ -3402,11 +3425,15 @@ void GgmlOvDecoder::compute_model_inputs() {
                 }
             }
             // Resolve nested VIEW nodes by following src[0] until the first non-VIEW tensor.
-            while (src->op == GGML_OP_VIEW && src->src[0] != nullptr) {
-                src = src->src[0];
-                src_name = get_tensor_ov_name(m_cgraph, src);
-                if (src->flags & GGML_TENSOR_FLAG_INPUT) {
-                    src_name = get_tensor_graph_input_ov_name(this, m_cgraph, src, node);
+            if (src->op == GGML_OP_VIEW && src->src[0] != nullptr) {
+                while (src->op == GGML_OP_VIEW && src->src[0] != nullptr) {
+                    src = src->src[0];
+                }
+                src_name = (src->flags & GGML_TENSOR_FLAG_INPUT) ?
+                               get_tensor_graph_input_ov_name(this, m_cgraph, src, node) :
+                               get_tensor_ov_name(m_cgraph, src);
+                if (m_model_inputs.find(src_name) != m_model_inputs.end()) {
+                    continue;
                 }
             }
             m_inputs[src_name] = src;
