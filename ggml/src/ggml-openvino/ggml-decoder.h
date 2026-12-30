@@ -333,6 +333,10 @@ public:
         return m_model_weights;
     }
 
+    virtual const std::vector<ov::frontend::ggml::ModelWeightViewOp> & get_model_weight_views() const override {
+        return m_model_weight_views;
+    }
+
     virtual std::set<std::string> get_model_output_names() const override { return m_model_output_names; }
 
     virtual std::set<std::string> get_cache_output_names() const override {
@@ -1000,6 +1004,7 @@ private:
     std::map<std::string, ov::frontend::ggml::ModelInputInfo> m_model_inputs;
     std::map<std::string, ov::frontend::ggml::ModelExtraInputInfo> m_model_extra_inputs;
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_weights;
+    std::vector<ov::frontend::ggml::ModelWeightViewOp> m_model_weight_views;
     std::map<std::string, ggml_tensor *> m_model_outputs;
     std::set<std::string> m_model_output_names;
     // The model was converted from a one-token graph of a model with one KV head, for can_run_tokens().

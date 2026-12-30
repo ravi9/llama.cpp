@@ -283,6 +283,50 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         (*tensor_map)[it.first] = it.second;
     }
 
+    for (const auto & view : ggml_model_decoder->get_model_weight_views()) {
+        auto src_it = tensor_map->find(view.src_name);
+        FRONT_END_GENERAL_CHECK(src_it != tensor_map->end(),
+                                "Weight view source not found in tensor map: ", view.src_name);
+        ov::Output<ov::Node> src_node = src_it->second;
+        ov::Output<ov::Node> out;
+        auto shape_const = [](const ov::Shape & s) {
+            return v0::Constant::create(element::i64, {s.size()}, std::vector<int64_t>(s.begin(), s.end()));
+        };
+        switch (view.op) {
+        case ModelWeightViewOp::Op::RESHAPE:
+            if (src_node.get_partial_shape().is_static() && src_node.get_shape() == view.shape) {
+                out = src_node;
+            } else {
+                out = std::make_shared<v1::Reshape>(src_node, shape_const(view.shape), false);
+            }
+            break;
+        case ModelWeightViewOp::Op::PERMUTE:
+        case ModelWeightViewOp::Op::TRANSPOSE:
+            if (src_node.get_partial_shape().rank().is_static() &&
+                src_node.get_partial_shape().rank().get_length() != static_cast<int64_t>(view.shape.size())) {
+                src_node = std::make_shared<v1::Reshape>(src_node, shape_const(view.shape), false);
+            }
+            out = std::make_shared<v1::Transpose>(
+                src_node, v0::Constant::create(element::i64, {view.perm.size()}, view.perm));
+            break;
+        case ModelWeightViewOp::Op::VIEW: {
+            auto flat = std::make_shared<v1::Reshape>(src_node, v0::Constant::create(element::i64, {1}, {-1}), false);
+            auto sliced = std::make_shared<v8::Slice>(
+                flat,
+                v0::Constant::create(element::i64, {1}, {static_cast<int64_t>(view.view_begin)}),
+                v0::Constant::create(element::i64, {1}, {static_cast<int64_t>(view.view_begin + view.view_size)}),
+                v0::Constant::create(element::i64, {1}, {1}),
+                v0::Constant::create(element::i64, {1}, {0}));
+            out = std::make_shared<v1::Reshape>(sliced, shape_const(view.shape), false);
+            break;
+        }
+        }
+        if (out.get_node_shared_ptr() != src_node.get_node_shared_ptr()) {
+            out.get_node_shared_ptr()->set_friendly_name(view.dst_name);
+        }
+        (*tensor_map)[view.dst_name] = out;
+    }
+
     if (tensor_map->count("sampling_rows")) {
         // Match ComputeParams::sampling_rows ordering without one Parameter per sampling branch.
         std::set<std::string> names;

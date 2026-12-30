@@ -943,13 +943,18 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
         auto * extra_base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
         if (extra_base->type == ggml_openvino_extra_base::Type::TENSOR) {
             auto * tensor_extra = static_cast<ggml_openvino_tensor_extra *>(extra_base);
-            if (!ggml_decoder->is_static() && GgmlOvDecoder::is_recurrent_cache(ggml_tensor) &&
-                ggml_openvino_buffer_is_remote(ggml_tensor)) {
-                const auto & tensor = *tensor_extra->tensor;
-                return ggml_decoder->cached_kv_tensor(ggml_tensor, tensor.get_element_type(), tensor.get_shape(),
-                                                      [&] { return tensor; });
+            const auto expected_shape = GgmlOvDecoder::get_shape(ggml_tensor);
+            const auto expected_type = GgmlOvDecoder::get_ov_type(ggml_tensor);
+            if (tensor_extra->tensor && tensor_extra->tensor->get_element_type() == expected_type &&
+                tensor_extra->tensor->get_shape() == expected_shape && tensor_extra->data == ggml_tensor->data) {
+                if (!ggml_decoder->is_static() && GgmlOvDecoder::is_recurrent_cache(ggml_tensor) &&
+                    ggml_openvino_buffer_is_remote(ggml_tensor)) {
+                    const auto & tensor = *tensor_extra->tensor;
+                    return ggml_decoder->cached_kv_tensor(ggml_tensor, tensor.get_element_type(), tensor.get_shape(),
+                                                          [&] { return tensor; });
+                }
+                return *tensor_extra->tensor;
             }
-            return *tensor_extra->tensor;
         }
     }
 
@@ -975,6 +980,13 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
                       (long) ggml_tensor->ne[0], (long) ggml_tensor->ne[1], (long) ggml_tensor->ne[2],
                       (long) ggml_tensor->ne[3]);
         return ov::Tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape);
+    }
+    if (ggml_openvino_buffer_is_remote(ggml_tensor) || ggml_openvino_buffer_is_usm_host(ggml_tensor)) {
+        auto remote_context = ggml_openvino_get_remote_context(ggml_decoder->device);
+        if (remote_context.has_value()) {
+            auto context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
+            return context.create_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape, input_data);
+        }
     }
     auto input_tensor = ov::Tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape, input_data);
     return input_tensor;
@@ -4857,8 +4869,7 @@ bool is_naive(ggml_cgraph * cgraph, bool is_static) {
         has_weight_matmul =
             has_weight_matmul ||
             ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
-             (is_weight_tensor(node->src[0]) || is_weight_tensor(node->src[1]))) ||
-            (node->op == GGML_OP_IM2COL && is_weight_tensor(node->src[0]));
+             (is_weight_tensor(node->src[0]) || is_weight_tensor(node->src[1])));
         has_weight_im2col = has_weight_im2col || (node->op == GGML_OP_IM2COL && is_weight_tensor(node->src[0]));
     }
     return !has_weights ||
