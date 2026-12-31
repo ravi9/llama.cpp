@@ -155,6 +155,7 @@ public:
     virtual const std::map<std::string, ModelInputInfo> & get_model_inputs() const = 0;
     virtual const std::map<std::string, ModelExtraInputInfo> & get_model_extra_inputs() const = 0;
     virtual const std::map<std::string, std::shared_ptr<ov::Node>> & get_model_weights() const = 0;
+
     virtual const std::vector<ModelWeightViewOp> & get_model_weight_views() const {
         static const std::vector<ModelWeightViewOp> empty;
         return empty;

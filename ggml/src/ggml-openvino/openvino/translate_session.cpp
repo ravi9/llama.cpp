@@ -294,7 +294,8 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         ov::Output<ov::Node> out;
         switch (view.op) {
         case ModelWeightViewOp::Op::RESHAPE:
-            if (view.shape.empty() || (src_node.get_partial_shape().is_static() && src_node.get_shape() == view.shape)) {
+            if (view.shape.empty() ||
+                (src_node.get_partial_shape().is_static() && src_node.get_shape() == view.shape)) {
                 out = src_node;
             } else {
                 out = std::make_shared<v1::Reshape>(src_node, shape_const(view.shape), false);
@@ -302,9 +303,8 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
             break;
         case ModelWeightViewOp::Op::PERMUTE: {
             const auto & src_ps = src_node.get_partial_shape();
-            if (src_ps.rank().is_static() && src_ps.rank().get_length() == 2 &&
-                view.shape.size() == 4 && view.shape[0] == 1 && view.shape[1] == 1 &&
-                view.perm == std::vector<int64_t>{0, 1, 3, 2}) {
+            if (src_ps.rank().is_static() && src_ps.rank().get_length() == 2 && view.shape.size() == 4 &&
+                view.shape[0] == 1 && view.shape[1] == 1 && view.perm == std::vector<int64_t>{0, 1, 3, 2}) {
                 // Keep 2D weight Constants rank 2 on transpose, matching translate_transpose.
                 out = std::make_shared<v1::Transpose>(src_node, v0::Constant::create(element::i64, {2}, {1, 0}));
                 break;
@@ -312,18 +312,16 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
             if (src_ps.rank().is_static() && src_ps.rank().get_length() != static_cast<int64_t>(view.shape.size())) {
                 src_node = std::make_shared<v1::Reshape>(src_node, shape_const(view.shape), false);
             }
-            out = std::make_shared<v1::Transpose>(
-                src_node, v0::Constant::create(element::i64, {view.perm.size()}, view.perm));
+            out = std::make_shared<v1::Transpose>(src_node,
+                                                  v0::Constant::create(element::i64, {view.perm.size()}, view.perm));
             break;
         }
         case ModelWeightViewOp::Op::VIEW: {
             auto flat = std::make_shared<v1::Reshape>(src_node, v0::Constant::create(element::i64, {1}, {-1}), false);
             auto sliced = std::make_shared<v8::Slice>(
-                flat,
-                v0::Constant::create(element::i64, {1}, {static_cast<int64_t>(view.view_begin)}),
+                flat, v0::Constant::create(element::i64, {1}, {static_cast<int64_t>(view.view_begin)}),
                 v0::Constant::create(element::i64, {1}, {static_cast<int64_t>(view.view_begin + view.view_size)}),
-                v0::Constant::create(element::i64, {1}, {1}),
-                v0::Constant::create(element::i64, {1}, {0}));
+                v0::Constant::create(element::i64, {1}, {1}), v0::Constant::create(element::i64, {1}, {0}));
             out = std::make_shared<v1::Reshape>(sliced, shape_const(view.shape), false);
             break;
         }

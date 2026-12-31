@@ -2918,6 +2918,13 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             ov::Tensor output_tensor;
             const bool inactive = (ggml_tensor->op != GGML_OP_NONE && !(ggml_tensor->flags & GGML_TENSOR_FLAG_COMPUTE)) ||
                                   ggml_nbytes(ggml_tensor) == 0;
+            const bool stage_remote = !compact_rows && !inactive && ggml_openvino_buffer_is_remote(ggml_tensor) &&
+                                      !can_bind_remote_output(*ggml_decoder, ggml_tensor);
+            // A KV cache output can have another shape than its ggml tensor, so the KV bindings come first.
+            std::optional<ov::Tensor> kv_output;
+            if (stage_remote && !(kv_output = try_make_kv_4d_tensor(ggml_decoder, ggml_tensor))) {
+                kv_output = try_make_kv_sliced_tensor(ggml_decoder, std::string(ggml_tensor->name), ggml_tensor);
+            }
             if (compact_rows) {
                 const auto & plan = get_compact_row_plan();
                 if (compact_banks.empty()) {
@@ -2946,9 +2953,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     }
                 }
                 output_tensor = scratch;
-            } else if (ggml_openvino_buffer_is_usm_host(ggml_tensor) ||
-                       (ggml_openvino_buffer_is_remote(ggml_tensor) &&
-                        !can_bind_remote_output(*ggml_decoder, ggml_tensor))) {
+            } else if (kv_output) {
+                output_tensor = *kv_output;
+            } else if (ggml_openvino_buffer_is_usm_host(ggml_tensor) || stage_remote) {
                 // Stage USM-host outputs (aliasing an input fails in the GPU plugin) and remote outputs
                 // that cannot be bound directly (split graphs, multi-stream KV, disabled remote outputs).
                 auto & scratch = ggml_decoder->runtime_output_scratch[ov_output_names[i]];
@@ -4893,10 +4900,8 @@ bool is_naive(ggml_cgraph * cgraph, bool is_static) {
         for (int j = 0; j < GGML_MAX_SRC && !has_weights; j++) {
             has_weights = is_weight_tensor(node->src[j]);
         }
-        has_weight_matmul =
-            has_weight_matmul ||
-            ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
-             (is_weight_tensor(node->src[0]) || is_weight_tensor(node->src[1])));
+        has_weight_matmul = has_weight_matmul || ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+                                                  (is_weight_tensor(node->src[0]) || is_weight_tensor(node->src[1])));
         has_weight_im2col = has_weight_im2col || (node->op == GGML_OP_IM2COL && is_weight_tensor(node->src[0]));
     }
     return !has_weights ||

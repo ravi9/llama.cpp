@@ -3311,7 +3311,8 @@ void GgmlOvDecoder::compute_model_inputs() {
                 }
             }
             if (auto existing = weight_view_names.find(step); existing != weight_view_names.end()) {
-                if (is_endpoint && existing->second != target_name && bound_weight_view_names.insert(target_name).second) {
+                if (is_endpoint && existing->second != target_name &&
+                    bound_weight_view_names.insert(target_name).second) {
                     ov::frontend::ggml::ModelWeightViewOp alias;
                     alias.dst_name = std::move(target_name);
                     alias.src_name = existing->second;
@@ -3320,15 +3321,13 @@ void GgmlOvDecoder::compute_model_inputs() {
                 }
                 continue;
             }
-            std::string dst_name = is_endpoint ?
-                                       target_name :
-                                       "__weight_view_" + std::to_string(weight_view_names.size());
+            std::string dst_name =
+                is_endpoint ? target_name : "__weight_view_" + std::to_string(weight_view_names.size());
             if (is_endpoint && !bound_weight_view_names.insert(dst_name).second) {
                 continue;
             }
-            std::string parent_name = parent == src->view_src ?
-                                          get_tensor_ov_name(m_cgraph, parent) :
-                                          weight_view_names.at(parent);
+            std::string parent_name =
+                parent == src->view_src ? get_tensor_ov_name(m_cgraph, parent) : weight_view_names.at(parent);
             weight_view_names.emplace(step, dst_name);
             ov::frontend::ggml::ModelWeightViewOp op;
             op.dst_name = std::move(dst_name);
