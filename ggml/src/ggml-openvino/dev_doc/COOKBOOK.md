@@ -1571,7 +1571,7 @@ GGML_OPENVINO_DIAG_GRAPH_IO=1 ./build/ReleaseOV/bin/llama-completion -m ~/models
     -c 512 -n 16 -no-cnv -p "Hello" 2>&1 | grep DIAG
 ```
 
-Print the values of each graph node, to compare a device with the ggml CPU backend. The backend compiles each node on its own, so the run is slow. CPU and GPU only. Models with recurrent state (Qwen3.5, LFM2.5, LFM3) fail with `Output name not found in tensor map: cache_r_l0`:
+Print the values of each graph node, to compare a device with the ggml CPU backend (CPU and GPU only). The backend compiles each node on its own, so the run is slow:
 
 ```bash
 # Text model

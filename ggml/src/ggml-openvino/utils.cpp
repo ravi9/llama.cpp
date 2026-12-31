@@ -4747,13 +4747,15 @@ enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) 
         std::lock_guard<std::mutex> execution_lock(r_ctx->execution_mutex);
         cgraph = get_compute_graph(cgraph, *r_ctx, !is_static && !r_ctx->stateful);
 
-        // Layout-only splits have no results to compile. Quantized KV permutations
+        // Layout-only and zero-byte splits have no results to compile. Quantized KV permutations
         // still need the decoder's cross-backend flash attention check.
-        const auto layout_only = [](const ggml_tensor * node) {
-            return ggml_op_is_empty(node->op) &&
-                   !(node->op == GGML_OP_PERMUTE && GgmlOvDecoder::is_quantized_kvcache(node->view_src));
+        const auto noop_node = [](const ggml_tensor * node) {
+            if (node->op == GGML_OP_PERMUTE && GgmlOvDecoder::is_quantized_kvcache(node->view_src)) {
+                return false;
+            }
+            return ggml_op_is_empty(node->op) || ggml_nbytes(node) == 0;
         };
-        if (std::all_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, layout_only)) {
+        if (std::all_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, noop_node)) {
             return GGML_STATUS_SUCCESS;
         }
 
