@@ -3405,8 +3405,9 @@ void GgmlOvDecoder::compute_model_outputs() {
         }
         const bool inactive_top_k = is_sampling_top_k(cur_node) && !(cur_node->flags & GGML_TENSOR_FLAG_COMPUTE);
         // llama flags result_norm in every graph but reads it only with embeddings on, when it has no consumer
-        // and is kept by the rule below.
-        const bool unread_embd = strcmp(cur_node->name, "result_norm") == 0 && cur_node_use_count > 0;
+        // and is kept by the rule below. The output rescore reads it too.
+        const bool unread_embd = strcmp(cur_node->name, "result_norm") == 0 && cur_node_use_count > 0 &&
+                                 !(m_is_static && ggml_openvino_npu_output_rescore_k() > 0);
         if (((cur_node->flags & GGML_TENSOR_FLAG_OUTPUT) && !unread_embd) || inactive_top_k) {
             const auto name = get_tensor_ov_name(m_cgraph, cur_node);
             m_model_outputs[name] = cur_node;

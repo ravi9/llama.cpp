@@ -18,5 +18,8 @@ bool ggml_openvino_npu_keeps_q8_0();
 // token_embd.weight on NPU. nullopt: no NPU-specific rule, use the common default.
 std::optional<ExtraQuantType> ggml_openvino_npu_token_embd_requant_type(const ggml_tensor * tensor);
 
+// output.weight on NPU (GGML_OPENVINO_NPU_OUTPUT_QUANT). nullopt: unset, use the common default (Q8_0_C).
+std::optional<ExtraQuantType> ggml_openvino_npu_output_requant_type(const ggml_tensor * tensor);
+
 // Any other weight on NPU.
 std::optional<ExtraQuantType> ggml_openvino_npu_weight_requant_type(const ggml_tensor * tensor);

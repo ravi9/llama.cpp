@@ -21,11 +21,24 @@
 #include <openvino/runtime/properties.hpp>
 #include <optional>
 #include <sstream>
+#include <vector>
 
 #if defined(__APPLE__)
 #    include <crt_externs.h>
 #elif !defined(_WIN32)
 extern char ** environ;
+#endif
+
+#ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#else
+#    include <sys/mman.h>
 #endif
 
 ov::Core & ov_singleton_core() {
@@ -150,6 +163,7 @@ constexpr env_var env_vars[] = {
     // One of a fixed set of values
     {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise|int8"},
     {"GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", env_type::ENUM, "f16|q8_0_c|q4_0_128|q4_0_c"},
+    {"GGML_OPENVINO_NPU_OUTPUT_QUANT", env_type::ENUM, "f16|q8_0_c|q4_0_128|q4_0_c"},
     {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_asym64|q4_asym64_all|native"},
     {"GGML_OPENVINO_ROPE_SINCOS", env_type::ENUM, "auto|host|device|device_f32"},
     // Numbers
@@ -159,6 +173,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_GDN_DECOMPOSE_CHUNK", env_type::INT},
     {"GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", env_type::INT},
     {"GGML_OPENVINO_GDN_Q_SCALE", env_type::FLOAT},
+    {"GGML_OPENVINO_NPU_OUTPUT_RESCORE", env_type::INT},
     // Switches
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY", env_type::BOOL},
     {"GGML_OPENVINO_NPU_BLOB_PREBUILD", env_type::BOOL},
@@ -772,6 +787,144 @@ bool ggml_openvino_npu_decode_unfold_enabled() {
     return ggml_openvino_getenv_int("GGML_OPENVINO_NPU_DECODE_UNFOLD") != 0;
 }
 
+int ggml_openvino_npu_output_rescore_k() {
+    if (!ggml_openvino_is_npu()) {
+        return 0;
+    }
+    const char * quant = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_OUTPUT_QUANT");
+    const bool lm_head_4bit = quant != nullptr && (strcmp(quant, "q4_0_c") == 0 || strcmp(quant, "q4_0_128") == 0);
+    const int k = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_OUTPUT_RESCORE", lm_head_4bit ? 64 : 0);
+    if (k > 0 && !lm_head_4bit) {
+        static std::once_flag warned;
+        std::call_once(warned, [] {
+            GGML_LOG_WARN("ggml-openvino: GGML_OPENVINO_NPU_OUTPUT_RESCORE needs a 4-bit GGML_OPENVINO_NPU_OUTPUT_QUANT "
+                          "(q4_0_c or q4_0_128), ignored\n");
+        });
+        return 0;
+    }
+    return k > 0 ? k : 0;
+}
+
+struct rescore_entry {
+    const ggml_backend_buffer * buffer;
+    const ggml_tensor * tensor;
+    std::shared_ptr<const ggml_openvino_rescore_weight> weight;
+};
+
+static std::mutex g_rescore_mutex;
+static std::vector<rescore_entry> g_rescore_entries;
+
+// The rescore reads 64 random rows per token: a page of the copy that the OS trimmed costs a hard fault (up to 150 ms
+// measured on a machine at its RAM limit), so the copy is locked in RAM.
+static uint8_t * rescore_alloc_locked(size_t size, bool & locked, size_t & ws_grow) {
+    locked = false;
+    ws_grow = 0;
+#ifdef _WIN32
+    auto * p = static_cast<uint8_t *>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (p == nullptr) {
+        return nullptr;
+    }
+    // VirtualLock is limited by the minimum working set: grow both limits by the size of the copy
+    SIZE_T ws_min = 0;
+    SIZE_T ws_max = 0;
+    const HANDLE process = GetCurrentProcess();
+    const size_t grow = size + (16u << 20);
+    if (GetProcessWorkingSetSize(process, &ws_min, &ws_max) &&
+        SetProcessWorkingSetSize(process, ws_min + grow, ws_max + grow)) {
+        ws_grow = grow;
+    }
+    locked = VirtualLock(p, size) != 0;
+    return p;
+#else
+    void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        return nullptr;
+    }
+    locked = mlock(p, size) == 0;
+    return static_cast<uint8_t *>(p);
+#endif
+}
+
+ggml_openvino_rescore_weight::~ggml_openvino_rescore_weight() {
+    if (data == nullptr) {
+        return;
+    }
+#ifdef _WIN32
+    VirtualFree(const_cast<uint8_t *>(data), 0, MEM_RELEASE);
+    SIZE_T ws_min = 0;
+    SIZE_T ws_max = 0;
+    const HANDLE process = GetCurrentProcess();
+    if (ws_grow > 0 && GetProcessWorkingSetSize(process, &ws_min, &ws_max) && ws_min > ws_grow && ws_max > ws_grow) {
+        SetProcessWorkingSetSize(process, ws_min - ws_grow, ws_max - ws_grow);
+    }
+#else
+    munmap(const_cast<uint8_t *>(data), size);
+#endif
+}
+
+void ggml_openvino_npu_rescore_keep_weight(const ggml_backend_buffer * buffer,
+                                           const ggml_tensor * tensor,
+                                           const void * data) {
+    if (ggml_openvino_npu_output_rescore_k() == 0 || strcmp(tensor->name, "output.weight") != 0 ||
+        tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+        return;
+    }
+    // only a 4-bit LM head needs it (output.weight that is not quantized keeps its type)
+    const auto requant = ggml_openvino_npu_output_requant_type(tensor);
+    if (!requant || (*requant != ExtraQuantType::Q4_0_C && *requant != ExtraQuantType::Q4_0_128)) {
+        return;
+    }
+    const size_t size = ggml_nbytes(tensor);
+    auto weight = std::make_shared<ggml_openvino_rescore_weight>();
+    bool locked = false;
+    uint8_t * copy = rescore_alloc_locked(size, locked, weight->ws_grow);
+    if (copy == nullptr) {
+        GGML_LOG_WARN("ggml-openvino: output rescore: cannot allocate %.1f MiB for output.weight, rescore off\n",
+                      size / 1048576.0);
+        return;
+    }
+    std::memcpy(copy, data, size);
+    weight->data = copy;
+    weight->size = size;
+    weight->type = tensor->type;
+    weight->n_embd = tensor->ne[0];
+    weight->n_vocab = tensor->ne[1];
+    {
+        std::lock_guard<std::mutex> lock(g_rescore_mutex);
+        auto it = std::find_if(g_rescore_entries.begin(), g_rescore_entries.end(),
+                               [&](const rescore_entry & e) { return e.tensor == tensor; });
+        if (it != g_rescore_entries.end()) {
+            it->buffer = buffer;
+            it->weight = std::move(weight);
+        } else {
+            g_rescore_entries.push_back({ buffer, tensor, std::move(weight) });
+        }
+    }
+    GGML_LOG_INFO("ggml-openvino: output rescore keeps a host copy of output.weight (%s, %.1f MiB, %s), top %d logits\n",
+                  ggml_type_name(tensor->type), size / 1048576.0, locked ? "locked in RAM" : "NOT locked",
+                  ggml_openvino_npu_output_rescore_k());
+    if (!locked) {
+        GGML_LOG_WARN("ggml-openvino: output rescore: the host copy is not locked in RAM; paged-out rows slow the decode\n");
+    }
+}
+
+void ggml_openvino_npu_rescore_drop_buffer(const ggml_backend_buffer * buffer) {
+    std::lock_guard<std::mutex> lock(g_rescore_mutex);
+    g_rescore_entries.erase(std::remove_if(g_rescore_entries.begin(), g_rescore_entries.end(),
+                                           [&](const rescore_entry & e) { return e.buffer == buffer; }),
+                            g_rescore_entries.end());
+}
+
+std::shared_ptr<const ggml_openvino_rescore_weight> ggml_openvino_npu_rescore_weight(const ggml_tensor * tensor) {
+    std::lock_guard<std::mutex> lock(g_rescore_mutex);
+    for (const auto & e : g_rescore_entries) {
+        if (e.tensor == tensor) {
+            return e.weight;
+        }
+    }
+    return nullptr;
+}
+
 int ggml_openvino_npu_decode_bucket() {
     if (!ggml_openvino_is_npu()) {
         return 0;
@@ -1183,6 +1336,11 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     }
 
     if (is_output) {
+        if (ggml_openvino_is_npu()) {
+            if (auto npu_type = ggml_openvino_npu_output_requant_type(tensor)) {
+                return npu_type;
+            }
+        }
         return ExtraQuantType::Q8_0_C;
     }
     if (ggml_openvino_is_npu()) {
