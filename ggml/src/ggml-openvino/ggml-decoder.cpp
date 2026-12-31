@@ -1096,7 +1096,8 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
         const bool plain_view = dst_view && base->op == GGML_OP_NONE && ggml_is_contiguous(dst) &&
                                 !is_recurrent_cache(base) && strncmp(base->name, "cache_", strlen("cache_")) != 0;
         if (node->src[0]->op == GGML_OP_VIEW) {
-            if (node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET) {
+            if (node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET &&
+                (is_gdn_snapshot_writeback(node) || is_recurrent_cache(base))) {
                 if (is_gdn_snapshot_writeback(node)) {
                     op_case = is_direct_gdn_view(node->src[0]) ? 12 : 11;
                 } else if (is_direct_gdn_view(node->src[0]) && !m_model_params.has_rs_rollback) {
