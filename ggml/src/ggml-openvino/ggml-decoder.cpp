@@ -156,16 +156,27 @@ bool GgmlOvDecoder::is_bound_to(const ggml_cgraph * cgraph) const {
     return true;
 }
 
+namespace {
+bool is_gdn_rms_norm(const ggml_tensor * node) {
+    return node->op == GGML_OP_RMS_NORM && node->src[0] != nullptr && node->src[0]->op == GGML_OP_VIEW &&
+           node->src[0]->src[0] != nullptr && node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET;
+}
+}  // namespace
+
 GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph, std::map<std::string, std::shared_ptr<ov::Node>> & model_weights) {
     m_cgraph = cgraph;
     m_model_weights = model_weights;
     m_naive = true;
+    bool needs_llm_params = false;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if ((cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET && cgraph->nodes[i]->op_params[0] > 1) ||
-            is_sampling_view(cgraph->nodes[i]) || is_conv_state_snapshot_writeback(cgraph->nodes[i]) ||
-            is_ssm_state_writeback(cgraph->nodes[i])) {
+        const auto * node = cgraph->nodes[i];
+        if ((node->op == GGML_OP_GATED_DELTA_NET && node->op_params[0] > 1) ||
+            is_sampling_view(node) || is_conv_state_snapshot_writeback(node) ||
+            is_ssm_state_writeback(node) || is_recurrent_cache_reset(node) ||
+            (node->op == GGML_OP_CPY && node->view_src != nullptr && is_recurrent_cache(node->view_src)) ||
+            is_gdn_rms_norm(node)) {
             std::tie(m_model_params, m_compute_params) = compute_llm_params(cgraph, false);
-            add_extra_inputs();
+            needs_llm_params = true;
             break;
         }
     }
@@ -176,6 +187,9 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph, std::map<std::string, std::sh
         m_node_info_list[node_n].node_op_type = compute_op_type(m_node_info_list[node_n].node);
     }
     compute_model_outputs();
+    if (needs_llm_params) {
+        add_extra_inputs();
+    }
 }
 
 namespace {
@@ -1082,10 +1096,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
         const bool plain_view = dst_view && base->op == GGML_OP_NONE && ggml_is_contiguous(dst) &&
                                 !is_recurrent_cache(base) && strncmp(base->name, "cache_", strlen("cache_")) != 0;
         if (node->src[0]->op == GGML_OP_VIEW) {
-            if (node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET) {
+            if (node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET &&
+                (is_gdn_snapshot_writeback(node) || is_recurrent_cache(base))) {
                 if (is_gdn_snapshot_writeback(node)) {
                     op_case = is_direct_gdn_view(node->src[0]) ? 12 : 11;
-                } else if (!m_model_params.has_rs_rollback) {
+                } else if (is_direct_gdn_view(node->src[0]) && !m_model_params.has_rs_rollback) {
                     // Write native GDN state into the runtime active range of the cache.
                     op_case = 10;
                 } else {
@@ -1132,6 +1147,10 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
                     }
                 }
             }
+            op_case = 4;
+        }
+        if (op_case == 0 && m_naive && dst_view && base->op == GGML_OP_NONE && ggml_is_contiguous(dst) &&
+            is_recurrent_cache(base)) {
             op_case = 4;
         }
         break;
@@ -1806,6 +1825,16 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             model_params.has_rs_rollback |= node->op_params[0] > 1;
             compute_params.gdn_attention_rows[get_tensor_ov_name(cgraph, node)] = node->src[2]->ne[2] * node->src[2]->ne[3];
         }
+        if (is_gdn_rms_norm(node)) {
+            const auto * gdn = node->src[0]->src[0];
+            if (model_params.state_size == -1 && gdn->src[0] != nullptr) {
+                model_params.state_size = gdn->src[0]->ne[0];
+            }
+            if (gdn->src[2] != nullptr) {
+                compute_params.gdn_attention_rows.emplace(
+                    get_tensor_ov_name(cgraph, gdn), gdn->src[2]->ne[2] * gdn->src[2]->ne[3]);
+            }
+        }
         if (is_sampling_view(node)) {
             compute_params.sampling_rows[get_tensor_ov_name(cgraph, node)] =
                 (node->flags & GGML_TENSOR_FLAG_COMPUTE) ? node->view_offs / node->src[0]->nb[1] : 0;
@@ -1893,17 +1922,26 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                         auto & begin = compute_params.conv_history_slot_begin;
                         begin = begin == -1 || begin == writeback.slot_begin ? writeback.slot_begin : -2;
                     }
-                } else if (is_gdn && !is_gdn_rollback && node->src[0]->src[0]->op_params[1] == 0 &&
-                           dest_view->ne[0] == cache->ne[0] && dest_view->view_offs % row_bytes == 0) {
-                    auto & begin = compute_params.gdn_state_slot_begin;
-                    begin = begin == -1 || begin == writeback.slot_begin ? writeback.slot_begin : -2;
+                } else if (is_gdn && !is_gdn_rollback && node->src[0]->src[0]->op_params[1] == 0) {
+                    if (dest_view->ne[0] == cache->ne[0] && dest_view->view_offs % row_bytes == 0) {
+                        auto & begin = compute_params.gdn_state_slot_begin;
+                        begin = begin == -1 || begin == writeback.slot_begin ? writeback.slot_begin : -2;
+                    }
+                    const auto * packed = node->src[0]->src[0];
+                    if (packed->nb[1] > 0 && node->src[0]->view_offs % packed->nb[1] == 0) {
+                        writeback.src_begin = (int) (node->src[0]->view_offs / packed->nb[1]);
+                    }
                 } else if (is_gdn_rollback) {
                     writeback.src_begin = (int) (node->src[0]->view_offs / node->src[0]->view_src->nb[1]);
                 } else if (is_extra_view) {
                     writeback.src_begin = (int) (node->src[0]->view_offs / row_bytes);
-                    if (!is_static && is_rs_cache_gather(node->src[0]->src[0])) {
+                    const ggml_tensor * gather = node->src[0]->src[0];
+                    const bool gather_in_graph =
+                        std::find(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, gather) !=
+                        cgraph->nodes + cgraph->n_nodes;
+                    if (!is_static && gather_in_graph && is_rs_cache_gather(gather)) {
                         // the OV gather keeps the n_rs - rows states that build_rs skips (GET_ROWS op_case 3)
-                        const ggml_tensor * rows = node->src[0]->src[0]->src[1];
+                        const ggml_tensor * rows = gather->src[1];
                         writeback.src_begin += (int) (rows->src[0]->ne[0] - rows->ne[0]);
                     }
                 }
@@ -2429,9 +2467,18 @@ void GgmlOvDecoder::add_extra_inputs() {
             create_1d_input("rs_slot_begin_" + node_name, slot);
         }
     }
+    std::unordered_map<std::string, int> node_op_cases;
+    if (!m_compute_params.rs_writebacks.empty()) {
+        node_op_cases.reserve(m_node_info_list.size());
+        for (const auto & info : m_node_info_list) {
+            node_op_cases.emplace(info.node_name, info.node_op_case);
+        }
+    }
     for (const auto & [node_name, writeback] : m_compute_params.rs_writebacks) {
+        const auto case_it = node_op_cases.find(node_name);
+        const int op_case = case_it != node_op_cases.end() ? case_it->second : -1;
         create_1d_input("rs_slot_begin_" + node_name, writeback.slot_begin);
-        if (!m_is_static && writeback.src_begin >= 0) {
+        if (!m_is_static && writeback.src_begin >= 0 && op_case != 10 && !(m_naive && op_case == 3)) {
             create_1d_input("rs_src_begin_" + node_name, writeback.src_begin);
         }
         if (writeback.seq_count >= 0) {
@@ -3237,8 +3284,11 @@ void GgmlOvDecoder::detect_fused_sdpa_patterns() {
 
 void GgmlOvDecoder::compute_model_inputs() {
     m_model_inputs.clear();
+    m_model_weight_views.clear();
     m_inputs.clear();
     m_kvcache_4d.clear();
+    std::unordered_map<const ggml_tensor *, std::string> weight_view_names;
+    std::unordered_set<std::string> bound_weight_view_names;
     // remember the KV caches that get_graph_input_shape gave the 4-D layout, so that they are bound with that shape
     auto note_kvcache_4d = [this](const ggml_tensor * input, const ggml_tensor * op, const ov::PartialShape & shape) {
         if (!m_is_stateful && is_kvcache(input, op) && shape.rank().is_static() && shape.rank().get_length() == 4 &&
@@ -3247,6 +3297,114 @@ void GgmlOvDecoder::compute_model_inputs() {
         }
     };
     const std::unordered_set<const ggml_tensor *> graph_nodes(m_cgraph->nodes, m_cgraph->nodes + m_cgraph->n_nodes);
+    auto add_weight_view_ops = [&](ggml_tensor * src) {
+        // Outer VIEW chains over a reshaped/base weight are handled by process_view_input_new.
+        ggml_tensor * cur = src;
+        while (cur != nullptr && cur->op == GGML_OP_VIEW && cur->src[0] != nullptr) {
+            cur = cur->src[0];
+        }
+        if (cur == nullptr || cur == src->view_src || graph_nodes.count(cur) != 0) {
+            return;
+        }
+        std::vector<ggml_tensor *> chain;
+        ggml_tensor * t = cur;
+        for (; t != nullptr && t != src->view_src; t = t->src[0]) {
+            if (t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE &&
+                t->op != GGML_OP_VIEW) {
+                return;
+            }
+            if (t->op == GGML_OP_PERMUTE) {
+                bool seen_axis[4] = {false, false, false, false};
+                for (size_t axis = 0; axis < 4; ++axis) {
+                    const int32_t out_axis = t->op_params[axis];
+                    if (out_axis < 0 || out_axis >= 4 || seen_axis[out_axis]) {
+                        return;
+                    }
+                    seen_axis[out_axis] = true;
+                }
+            }
+            if (t->op == GGML_OP_VIEW) {
+                ggml_tensor * parent = t->src[0];
+                const size_t type_size = ggml_type_size(t->type);
+                const size_t blck_size = ggml_blck_size(t->type);
+                if (parent == nullptr || t->type != parent->type || !ggml_is_contiguous(parent) ||
+                    !ggml_is_contiguous(t) || t->view_offs < parent->view_offs || type_size == 0 || blck_size == 0 ||
+                    (t->view_offs - parent->view_offs) % type_size != 0) {
+                    return;
+                }
+                const size_t blocks = (t->view_offs - parent->view_offs) / type_size;
+                const int64_t t_elems = ggml_nelements(t);
+                const int64_t parent_elems = ggml_nelements(parent);
+                if (t_elems < 0 || parent_elems < 0 || blocks > static_cast<size_t>(parent_elems) / blck_size ||
+                    static_cast<size_t>(t_elems) > static_cast<size_t>(parent_elems) - blocks * blck_size) {
+                    return;
+                }
+            }
+            chain.push_back(t);
+        }
+        if (t != src->view_src) {
+            return;
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            ggml_tensor * step = *it;
+            ggml_tensor * parent = step->src[0];
+            const bool is_endpoint = (step == cur);
+            std::string target_name;
+            if (is_endpoint) {
+                target_name = get_tensor_ov_name(m_cgraph, step);
+                if (m_model_weights.find(target_name) != m_model_weights.end()) {
+                    // Truncated raw name collides with a base weight Constant; do not overwrite it.
+                    return;
+                }
+            }
+            if (auto existing = weight_view_names.find(step); existing != weight_view_names.end()) {
+                if (is_endpoint && existing->second != target_name &&
+                    bound_weight_view_names.insert(target_name).second) {
+                    ov::frontend::ggml::ModelWeightViewOp alias;
+                    alias.dst_name = std::move(target_name);
+                    alias.src_name = existing->second;
+                    alias.op = ov::frontend::ggml::ModelWeightViewOp::Op::RESHAPE;
+                    m_model_weight_views.push_back(std::move(alias));
+                }
+                continue;
+            }
+            std::string dst_name =
+                is_endpoint ? target_name : "__weight_view_" + std::to_string(weight_view_names.size());
+            if (is_endpoint && !bound_weight_view_names.insert(dst_name).second) {
+                continue;
+            }
+            std::string parent_name =
+                parent == src->view_src ? get_tensor_ov_name(m_cgraph, parent) : weight_view_names.at(parent);
+            weight_view_names.emplace(step, dst_name);
+            ov::frontend::ggml::ModelWeightViewOp op;
+            op.dst_name = std::move(dst_name);
+            op.src_name = std::move(parent_name);
+            if (step->op == GGML_OP_RESHAPE) {
+                op.op = ov::frontend::ggml::ModelWeightViewOp::Op::RESHAPE;
+                op.shape = get_shape(step);
+            } else if (step->op == GGML_OP_PERMUTE) {
+                op.op = ov::frontend::ggml::ModelWeightViewOp::Op::PERMUTE;
+                op.shape = get_shape(parent);
+                op.perm.assign(4, 0);
+                for (size_t input_axis = 0; input_axis < 4; ++input_axis) {
+                    const size_t output_axis = static_cast<size_t>(step->op_params[input_axis]);
+                    op.perm[3 - output_axis] = static_cast<int64_t>(3 - input_axis);
+                }
+            } else if (step->op == GGML_OP_TRANSPOSE) {
+                op.op = ov::frontend::ggml::ModelWeightViewOp::Op::PERMUTE;
+                op.shape = get_shape(parent);
+                op.perm = {0, 1, 3, 2};
+            } else {
+                const size_t type_size = ggml_type_size(step->type);
+                const size_t blck_size = ggml_blck_size(step->type);
+                op.op = ov::frontend::ggml::ModelWeightViewOp::Op::VIEW;
+                op.shape = get_shape(step);
+                op.view_begin = ((step->view_offs - parent->view_offs) / type_size) * blck_size;
+                op.view_size = static_cast<size_t>(ggml_nelements(step));
+            }
+            m_model_weight_views.push_back(std::move(op));
+        }
+    };
     for (int i = 0; i < m_cgraph->n_nodes; i++) {
         ggml_tensor * node = m_cgraph->nodes[i];
         // the node op is NONE means this node maybe as input of later nodes, we should add it to model inputs for this node.
@@ -3279,13 +3437,13 @@ void GgmlOvDecoder::compute_model_inputs() {
             if (m_model_weights.find(src_name) != m_model_weights.end()) {
                 continue;
             }
+            if (graph_nodes.count(src) != 0) {
+                continue;
+            }
             // A view over a weight is served by the base tensor's Constant, never by a Parameter.
             if (src->view_src != nullptr &&
                 m_model_weights.find(get_tensor_ov_name(m_cgraph, src->view_src)) != m_model_weights.end()) {
-                continue;
-            }
-
-            if (graph_nodes.count(src) != 0) {
+                add_weight_view_ops(src);
                 continue;
             }
             if (m_model_inputs.find(src_name) != m_model_inputs.end()) {
@@ -3313,9 +3471,16 @@ void GgmlOvDecoder::compute_model_inputs() {
                 }
             }
             // Resolve nested VIEW nodes by following src[0] until the first non-VIEW tensor.
-            while (src->op == GGML_OP_VIEW && src->src[0] != nullptr) {
-                src = src->src[0];
-                src_name = get_tensor_ov_name(m_cgraph, src);
+            if (src->op == GGML_OP_VIEW && src->src[0] != nullptr) {
+                while (src->op == GGML_OP_VIEW && src->src[0] != nullptr) {
+                    src = src->src[0];
+                }
+                src_name = (src->flags & GGML_TENSOR_FLAG_INPUT) ?
+                               get_tensor_graph_input_ov_name(this, m_cgraph, src, node) :
+                               get_tensor_ov_name(m_cgraph, src);
+                if (m_model_inputs.find(src_name) != m_model_inputs.end()) {
+                    continue;
+                }
             }
             m_inputs[src_name] = src;
             m_model_inputs[src_name] = {get_ov_type(src),
@@ -4117,7 +4282,11 @@ std::string GgmlOvDecoder::get_view_input_src_name(int node_idx, const std::stri
         if (view_index < it->second.size()) {
             auto * view_tensor = it->second[view_index].second;
             if (view_tensor && view_tensor->src[0]) {
-                return get_tensor_ov_name(m_cgraph, view_tensor->src[0]);
+                auto * base = view_tensor->src[0];
+                if (base->flags & GGML_TENSOR_FLAG_INPUT) {
+                    return get_tensor_graph_input_ov_name(this, m_cgraph, base, m_node_info_list[node_idx].node);
+                }
+                return get_tensor_ov_name(m_cgraph, base);
             }
         }
     }
@@ -4241,8 +4410,8 @@ std::string GgmlOvDecoder::get_inplace_op_src(int node_idx) const {
         return "";
     }
     const int op_case = m_node_info_list[node_idx].node_op_case;
-    if (node->op == GGML_OP_CPY && (op_case == 1 || op_case == 2 || op_case == 3) &&
-        m_compute_params.s_copy_active_slot_len == -1) {
+    if (node->op == GGML_OP_CPY && (op_case == 1 || op_case == 2 || op_case == 3 || op_case == 10) &&
+        m_compute_params.rs_writebacks.count(m_node_info_list[node_idx].node_name) == 0) {
         return "";
     }
     return get_tensor_ov_name(m_cgraph, node->view_src);
@@ -4440,13 +4609,25 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             }
             break;
         case GGML_OP_MUL:
-        case GGML_OP_MUL_MAT:
             m_node_dynamic_dims[node] = -1;
             if (m_node_dynamic_dims[node->src[0]] != -1) {
                 m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
             }
             if (m_node_dynamic_dims[node->src[1]] != -1) {
                 m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
+            }
+            break;
+        case GGML_OP_MUL_MAT:
+            m_node_dynamic_dims[node] = -1;
+            if (m_node_dynamic_dims[node->src[0]] != -1) {
+                const int d = m_node_dynamic_dims[node->src[0]];
+                m_node_dynamic_dims[node] = (d == 0) ? -1 : (d == 1 ? 0 : d);
+            }
+            if (m_node_dynamic_dims[node->src[1]] != -1) {
+                const int d = m_node_dynamic_dims[node->src[1]];
+                if (d != 0) {
+                    m_node_dynamic_dims[node] = d;
+                }
             }
             break;
         case GGML_OP_PERMUTE:
@@ -4807,10 +4988,14 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                         m_node_dynamic_dims[node] = 2;  // N  -> N  (1D: b->ne[2] is the batch/channel dim)
                     }
                 }
-                if (m_node_dynamic_dims[node] != -1 && ((is_2D && src_dyn == 3) || (!is_2D && src_dyn == 2))) {
-                    OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
-                                    "Dynamic dim value mismatch for IM2COL node: " + std::string(node->name) +
-                                        " and its src[1]: " + std::string(node->src[1]->name));
+                if (m_node_dynamic_dims[node] != -1) {
+                    if ((is_2D && src_dyn == 3) || (!is_2D && src_dyn == 2)) {
+                        OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
+                                        "Dynamic dim value mismatch for IM2COL node: " + std::string(node->name) +
+                                            " and its src[1]: " + std::string(node->src[1]->name));
+                    } else if (m_is_static && node->src[1]->ne[src_dyn] != node->ne[m_node_dynamic_dims[node]]) {
+                        m_node_dynamic_dims[node] = -1;
+                    }
                 }
             }
             break;
@@ -4826,10 +5011,14 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 } else if (src_dyn == 3) {
                     m_node_dynamic_dims[node] = 3;  // N  -> N
                 }
-                if (m_node_dynamic_dims[node] != -1 && src_dyn == 3) {
-                    OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
-                                    "Dynamic dim value mismatch for IM2COL_3D node: " + std::string(node->name) +
-                                        " and its src[1]: " + std::string(node->src[1]->name));
+                if (m_node_dynamic_dims[node] != -1) {
+                    if (src_dyn == 3) {
+                        OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
+                                        "Dynamic dim value mismatch for IM2COL_3D node: " + std::string(node->name) +
+                                            " and its src[1]: " + std::string(node->src[1]->name));
+                    } else if (m_is_static && node->src[1]->ne[src_dyn] != node->ne[m_node_dynamic_dims[node]]) {
+                        m_node_dynamic_dims[node] = -1;
+                    }
                 }
             }
             break;

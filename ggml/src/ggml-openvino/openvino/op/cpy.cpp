@@ -188,18 +188,28 @@ OutputVector translate_cpy(const NodeContext & context) {
         if (src.get_element_type() != context.get_output_type()) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
         }
+        ov::Output<ov::Node> src_rows = src;
+        const auto base_ps = base.get_partial_shape();
+        const auto src_ps = src.get_partial_shape();
+        if (base_ps.rank().is_static() && base_ps.rank().get_length() == 4 && base_ps[3].is_static() &&
+            (!src_ps.rank().is_static() || src_ps.rank().get_length() != 4 || !src_ps[3].is_static() ||
+             src_ps[3].get_length() != base_ps[3].get_length())) {
+            auto row_shape = ov::op::v0::Constant::create(
+                ov::element::i64, {4}, std::vector<int64_t>{1, 1, -1, base_ps[3].get_length()});
+            src_rows = std::make_shared<ov::op::v1::Reshape>(src, row_shape, false);
+        }
         auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
         auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
         auto int_max = ov::op::v0::Constant::create(ov::element::i64, {1}, {INT_MAX});
         auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
         auto begin = context.get_input("rs_slot_begin_" + context.get_name());
         auto src_len = std::make_shared<ov::op::v8::Gather>(
-            std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,
+            std::make_shared<ov::op::v3::ShapeOf>(src_rows, ov::element::i64), axis,
             ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
         auto end = std::make_shared<ov::op::v1::Add>(begin, src_len);
         auto head_part = std::make_shared<ov::op::v8::Slice>(base, zero, begin, one, axis);
         auto tail_part = std::make_shared<ov::op::v8::Slice>(base, end, int_max, one, axis);
-        auto updated = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head_part, src, tail_part}, 2);
+        auto updated = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head_part, src_rows, tail_part}, 2);
         return rename_outputs_with_suffix({src, updated}, context.get_name());
     }
 
@@ -383,7 +393,8 @@ OutputVector translate_cpy(const NodeContext & context) {
         } else {
             // op_case 3: gathered remainder rows already have the cache slot layout [1, 1, extra, feature]
             src = context.get_input(0);
-            if (context.get_view_input_size(0) > 0 && !context.is_static()) {
+            const std::string src_begin_name = "rs_src_begin_" + context.get_name();
+            if (context.get_view_input_size(0) > 0 && !context.is_static() && context.has_input(src_begin_name)) {
                 // build_rs gathers active and extra rows together. The remainder boundary moves
                 // with the active sequences, so do not capture the first batch's VIEW offset.
 
@@ -392,8 +403,7 @@ OutputVector translate_cpy(const NodeContext & context) {
                 if (src_rank.is_static() && src_rank.get_length() == 3) {
                     src = std::make_shared<ov::op::v0::Unsqueeze>(src, zero);
                 }
-                src = std::make_shared<ov::op::v8::Slice>(src,
-                    context.get_input("rs_src_begin_" + context.get_name()), int_max, one, axis);
+                src = std::make_shared<ov::op::v8::Slice>(src, context.get_input(src_begin_name), int_max, one, axis);
             } else {
                 src = process_view_input_new(context, 0);
             }

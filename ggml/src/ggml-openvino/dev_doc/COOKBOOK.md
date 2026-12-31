@@ -1571,6 +1571,19 @@ GGML_OPENVINO_DIAG_GRAPH_IO=1 ./build/ReleaseOV/bin/llama-completion -m ~/models
     -c 512 -n 16 -no-cnv -p "Hello" 2>&1 | grep DIAG
 ```
 
+Print the values of each graph node, to compare a device with the ggml CPU backend (CPU and GPU only). The backend compiles each node on its own, so the run is slow:
+
+```bash
+# Text model
+GGML_OPENVINO_DEVICE=GPU ./build/ReleaseOV/bin/llama-eval-callback -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf \
+    -c 64 -p "The capital of France is" > gpu.txt 2>&1
+# The same on the ggml CPU backend
+./build/ReleaseOV/bin/llama-eval-callback -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf \
+    -c 64 -p "The capital of France is" -dev none > ref.txt 2>&1
+```
+
+For an image encoder, put `MTMD_DEBUG_GRAPH=1` in front of a `llama-mtmd-cli` command from [Image input](#image-input). This also works for the image encoders of Qwen3.5 and LFM2.5-VL.
+
 NPUW dumps. They need an OpenVINO developer build (`NPU_PLUGIN_DEVELOPER_BUILD`):
 
 ```bash

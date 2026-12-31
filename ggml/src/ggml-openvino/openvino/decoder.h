@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace ov {
 namespace frontend {
@@ -17,6 +18,23 @@ namespace ggml {
 struct ModelInputInfo {
     element::Type type;
     PartialShape shape;
+};
+
+struct ModelWeightViewOp {
+    enum class Op {
+        RESHAPE,
+        PERMUTE,
+        VIEW,
+    };
+
+    std::string dst_name;
+    std::string src_name;
+    Op op;
+    // Target shape for RESHAPE/VIEW; 4D source shape for PERMUTE when lifting a lower-rank weight Constant.
+    Shape shape;
+    std::vector<int64_t> perm;
+    size_t view_begin = 0;
+    size_t view_size = 0;
 };
 
 struct ModelExtraInputInfo {
@@ -137,6 +155,11 @@ public:
     virtual const std::map<std::string, ModelInputInfo> & get_model_inputs() const = 0;
     virtual const std::map<std::string, ModelExtraInputInfo> & get_model_extra_inputs() const = 0;
     virtual const std::map<std::string, std::shared_ptr<ov::Node>> & get_model_weights() const = 0;
+
+    virtual const std::vector<ModelWeightViewOp> & get_model_weight_views() const {
+        static const std::vector<ModelWeightViewOp> empty;
+        return empty;
+    }
     virtual std::set<std::string> get_model_output_names() const = 0;
     // KV-only prefill (GGML_OPENVINO_KV_ONLY_PREFILL): the model keeps only the cache outputs, see
     // pass::KeepCacheResults.
