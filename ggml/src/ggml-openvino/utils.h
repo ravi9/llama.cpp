@@ -403,6 +403,12 @@ struct ov_runtime_context {
     // Graphs that differ only in constant operator parameters, for example in the scale of a LoRA adapter. Each compiled model holds its own copy of the weights. One for each of the four default slots of llama-server.
     static constexpr size_t max_graphs_other_params = 4;
     size_t stateful_kv_size;
+    // Key of the last static graph. A graph that llama.cpp reuses keeps its ggml_cgraph::uid, so its key is kept too.
+    // The output flags of the nodes are part of the key but not of the uid, so a hash of them is kept as well.
+    uint64_t last_graph_uid = 0;
+    bool last_graph_static = false;
+    size_t last_graph_outputs = 0;
+    std::shared_ptr<const graph_key> last_graph_key;
     // cache hits since the last compile, see GGML_OPENVINO_RELEASE_WEIGHTS in ov_graph_compute_dynamic()
     size_t hits_since_compile = 0;
     std::map<std::string, std::string> kv_state_input_name_map;
