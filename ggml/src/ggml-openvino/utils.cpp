@@ -3986,7 +3986,21 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     if (m_params.n_heads_kv == -1) {
         prefill_chunk_size = static_cast<int>(input_tokens);
     }
-    graph_key key(cgraph, is_static);
+    // The same non-zero uid is the same graph (ggml-impl.h). execution_mutex serializes this; the local copy of the
+    // pointer keeps the key valid for the whole call.
+    size_t outputs = static_cast<size_t>(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        outputs = outputs * 131 + ((cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_OUTPUT) ? i + 1 : 0);
+    }
+    if (cgraph->uid == 0 || cgraph->uid != r_ctx->last_graph_uid || is_static != r_ctx->last_graph_static ||
+        outputs != r_ctx->last_graph_outputs || !r_ctx->last_graph_key) {
+        r_ctx->last_graph_key = std::make_shared<const graph_key>(cgraph, is_static);
+        r_ctx->last_graph_uid = cgraph->uid;
+        r_ctx->last_graph_static = is_static;
+        r_ctx->last_graph_outputs = outputs;
+    }
+    const std::shared_ptr<const graph_key> key_ptr = r_ctx->last_graph_key;
+    const graph_key & key = *key_ptr;
     static const bool cache_enabled = !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_CACHE");
     bool cache_hit = false;
 
